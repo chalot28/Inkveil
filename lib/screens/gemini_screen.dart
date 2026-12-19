@@ -1,0 +1,1543 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:path/path.dart' as p;
+import '../models/note.dart';
+import '../services/ai_service.dart';
+import '../services/local_database_service.dart';
+import '../widgets/app_snackbar.dart';
+import '../widgets/m3e_loading_indicator.dart';
+import '../widgets/typing_indicator.dart';
+import '../services/auth_service.dart';
+import 'quill_editor_screen.dart';
+
+class GeminiScreen extends StatefulWidget {
+  final Map<String, String>? initialNote;
+  const GeminiScreen({super.key, this.initialNote});
+
+  @override
+  State<GeminiScreen> createState() => _GeminiScreenState();
+}
+
+class _GeminiScreenState extends State<GeminiScreen> {
+  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  final TextEditingController _textController = TextEditingController();
+  final AiService _aiService = AiService();
+  final ScrollController _scrollController = ScrollController();
+  final ImagePicker _picker = ImagePicker();
+  final AuthService _authService = AuthService();
+
+  List<Map<String, dynamic>> _chatHistory = [];
+  List<Map<String, dynamic>> _sessions = [];
+  int? _currentSessionId;
+  bool _isLoading = false;
+  bool _isCancelled = false;
+  AiMode _selectedMode = AiMode.chat;
+  XFile? _selectedImage;
+  bool _showScrollToBottom = false;
+
+  // Translation Support
+  final List<String> _languages = [
+    'Tiếng Việt', 'English', '中文 (Tiếng Trung)', '日本語 (Tiếng Nhật)', 
+    '한국어 (Tiếng Hàn)', 'Français', 'Deutsch', 'Español', 'Русский', 'Tiếng Thái'
+  ];
+  String _targetLanguage = 'Tiếng Việt';
+
+  // @ Mention support
+  final FocusNode _textFocusNode = FocusNode();
+  OverlayEntry? _mentionOverlay;
+  List<Map<String, dynamic>> _mentionSuggestions = [];
+  bool _showMentionSuggestions = false;
+  String _currentMentionQuery = '';
+  
+  // Store note content by title for @ mentions
+  final Map<String, String> _mentionedNotes = {};
+  final Map<String, int> _mentionedNoteIds = {}; // Map Title -> ID for applying suggestions
+
+  @override
+  void initState() {
+    super.initState();
+    _authService.addListener(_handleAuthChange);
+    _loadSessions();
+    _scrollController.addListener(_scrollListener);
+
+    // Handle initial note context if provided
+    if (widget.initialNote != null) {
+      final title = widget.initialNote!['title'] ?? 'Ghi chú';
+      final content = widget.initialNote!['content'] ?? '';
+      if (title.isNotEmpty) {
+        _mentionedNotes[title] = content;
+        _textController.text = 'Hãy giúp tôi với ghi chú @"$title"';
+        _selectedMode = AiMode.noteExpert;
+      }
+    }
+  }
+
+  void _handleAuthChange() {
+    _currentSessionId = null;
+    _chatHistory = [];
+    _loadSessions();
+  }
+
+  void _scrollListener() {
+    if (_scrollController.hasClients) {
+      bool show = _scrollController.offset < _scrollController.position.maxScrollExtent - 300;
+      if (show != _showScrollToBottom) {
+        setState(() => _showScrollToBottom = show);
+      }
+    }
+  }
+
+  Future<void> _loadSessions() async {
+    final sessions = await _aiService.getSessions();
+    if (mounted) {
+      setState(() {
+        _sessions = sessions;
+      });
+      
+      if (_sessions.isNotEmpty) {
+        // If we have sessions, select the most recent one (first one)
+        _switchSession(_sessions.first['id']);
+      } else {
+        // No sessions, create a default one or just stay in empty state?
+        // Let's create a new one automatically to start fresh
+        _createNewSession();
+      }
+    }
+  }
+
+  Future<void> _createNewSession() async {
+    // Check if current session is empty
+    if (_chatHistory.isEmpty && _currentSessionId != null) {
+      // Already in a new/empty session
+      if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+        Navigator.pop(context); // Close drawer logic
+      }
+      AppSnackBar.info(context, 'Đang ở cuộc trò chuyện mới');
+      return;
+    }
+
+    // Generate a default title
+    const title = 'Đoạn chat mới';
+    final id = await _aiService.createSession(title);
+    
+    // Reload sessions and switch to new one
+    await _loadSessions(); 
+  }
+
+  Future<void> _switchSession(int sessionId) async {
+    setState(() {
+      _currentSessionId = sessionId;
+      _chatHistory = []; // Clear current view while loading
+      _isLoading = true;
+    });
+    
+    // Close drawer if open
+    if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+      Navigator.pop(context);
+    }
+    
+    await _loadHistory(sessionId);
+    
+    if (mounted) {
+      setState(() {
+        _isLoading = false;
+      });
+    }
+  }
+
+  Future<void> _deleteSession(int sessionId) async {
+    // Goal 3 & 4: Delete session images along with data
+    final history = await _aiService.getHistory(sessionId: sessionId);
+    for (var msg in history) {
+      if (msg['image_path'] != null) {
+        try {
+          final file = File(msg['image_path']);
+          if (await file.exists()) {
+            await file.delete();
+             print('🗑️ Deleted session image: ${msg['image_path']}');
+          }
+        } catch (e) {
+          print('⚠️ Error deleting session image: $e');
+        }
+      }
+    }
+    await _aiService.deleteChatSession(sessionId);
+    
+    if (mounted) {
+      // Refresh sessions
+      final sessions = await _aiService.getSessions();
+      setState(() {
+        _sessions = sessions;
+      });
+      
+      if (_currentSessionId == sessionId) {
+        if (_sessions.isNotEmpty) {
+          _switchSession(_sessions.first['id']);
+        } else {
+          _createNewSession();
+        }
+      }
+    }
+  }
+
+  Future<void> _renameSession(int sessionId, String currentTitle) async {
+    final controller = TextEditingController(text: currentTitle);
+    
+    await showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Đổi tên đoạn chat'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(hintText: 'Nhập tên mới'),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Hủy'),
+          ),
+          TextButton(
+            onPressed: () async {
+              if (controller.text.trim().isNotEmpty) {
+                await _aiService.renameChatSession(sessionId, controller.text.trim());
+                Navigator.pop(context);
+                _loadSessions(); // Refresh list
+              }
+            },
+            child: const Text('Lưu'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _loadHistory(int sessionId) async {
+    final history = await _aiService.getHistory(sessionId: sessionId);
+    if (mounted) {
+      setState(() {
+        _chatHistory = List<Map<String, dynamic>>.from(history);
+      });
+      _scrollToBottom();
+    }
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        _scrollController.animateTo(
+          _scrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  Future<void> _pickImage(ImageSource source) async {
+    try {
+      final XFile? image = await _picker.pickImage(source: source);
+      if (image != null) {
+        setState(() {
+          _selectedImage = image;
+          // Auto switch to solve mode if image is picked
+          if (_selectedMode == AiMode.chat) {
+            _selectedMode = AiMode.solve;
+          }
+        });
+      }
+    } catch (e) {
+      AppSnackBar.error(context, 'Lỗi chọn ảnh: $e');
+    }
+  }
+
+  void _cancelGeneration() {
+    setState(() {
+      _isCancelled = true;
+      _isLoading = false;
+    });
+  }
+
+  Future<String?> _saveImageToAppStorage(String tempPath) async {
+    try {
+      final appDir = await getApplicationSupportDirectory();
+      final chatImagesDir = Directory(p.join(appDir.path, 'chat_images'));
+      if (!await chatImagesDir.exists()) {
+        await chatImagesDir.create(recursive: true);
+      }
+
+      final fileName = 'chat_img_${DateTime.now().millisecondsSinceEpoch}${p.extension(tempPath)}';
+      final newPath = p.join(chatImagesDir.path, fileName);
+      
+      await File(tempPath).copy(newPath);
+      return newPath;
+    } catch (e) {
+      print('Error saving image: $e');
+      return null;
+    }
+  }
+
+  Future<void> _openRagCitationSheet() async {
+    final queryController = TextEditingController();
+    String? answer;
+    List<Note> citations = [];
+    bool searching = false;
+
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              16,
+              16,
+              16,
+              MediaQuery.of(ctx).viewInsets.bottom + 20,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Hỏi đáp kho ghi chú (RAG)', style: Theme.of(ctx).textTheme.titleLarge),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: queryController,
+                        decoration: const InputDecoration(
+                          hintText: 'Ví dụ: Cấu hình PC tui tính build là gì?',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: searching
+                          ? null
+                          : () async {
+                              final q = queryController.text.trim();
+                              if (q.isEmpty) return;
+                              setSheetState(() => searching = true);
+                              try {
+                                final res = await _aiService.ragQueryWithCitations(q);
+                                setSheetState(() {
+                                  answer = res.answer;
+                                  citations = res.citations;
+                                  searching = false;
+                                });
+                              } catch (e) {
+                                setSheetState(() {
+                                  answer = 'Lỗi RAG: $e';
+                                  searching = false;
+                                });
+                              }
+                            },
+                      child: const Text('Hỏi'),
+                    ),
+                  ],
+                ),
+                if (searching) ...[
+                  const SizedBox(height: 20),
+                  const Center(child: M3ELoadingIndicator(size: 36, contained: true)),
+                ],
+                if (answer != null) ...[
+                  const SizedBox(height: 14),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: SingleChildScrollView(child: MarkdownBody(data: answer!)),
+                  ),
+                ],
+                if (citations.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text('Nguồn trích dẫn (${citations.length}):',
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: citations
+                        .map(
+                          (n) => ActionChip(
+                            avatar: const Icon(Icons.article_outlined, size: 15),
+                            label: Text(n.title, style: const TextStyle(fontSize: 12)),
+                            onPressed: () {
+                              Navigator.pop(ctx);
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(builder: (_) => QuillEditorScreen(note: n)),
+                              );
+                            },
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _sendMessage() async {
+    final message = _textController.text.trim();
+    if (message.isEmpty && _selectedImage == null) return;
+
+    // Ensure we have a session
+    if (_currentSessionId == null) {
+      await _createNewSession();
+    }
+
+    final tempImagePath = _selectedImage?.path;
+    String? imagePath = tempImagePath;
+    
+    // Save image to stable storage if exists
+    if (tempImagePath != null) {
+      final stablePath = await _saveImageToAppStorage(tempImagePath);
+      if (stablePath != null) {
+        imagePath = stablePath;
+        // Goal 1: Clear Cache immediately after copying
+        try {
+          final tempFile = File(tempImagePath);
+          if (await tempFile.exists()) {
+            await tempFile.delete();
+            print('🗑️ Deleted temp cache image: $tempImagePath');
+          }
+        } catch (e) {
+          print('⚠️ Error deleting temp image: $e');
+        }
+      }
+    }
+
+    final mode = _selectedMode;
+    
+    // Process @ mentions: replace @"note_title" with actual note content
+    String processedMessage = message;
+    final mentionPattern = RegExp(r'@"([^"]+)"');
+    final matches = mentionPattern.allMatches(message);
+    
+    for (final match in matches) {
+      final noteTitle = match.group(1);
+      if (noteTitle != null && _mentionedNotes.containsKey(noteTitle)) {
+        final noteContent = _mentionedNotes[noteTitle]!;
+        // Replace @"title" with the actual content for AI processing
+        processedMessage = processedMessage.replaceFirst(
+          match.group(0)!,
+          '\n\n--- Nội dung ghi chú "$noteTitle" ---\n$noteContent\n--- Kết thúc ghi chú ---\n\n'
+        );
+      }
+    }
+
+    _textController.clear();
+    setState(() {
+      _chatHistory.add({
+        'role': 'user',
+        'message': message.isEmpty ? "[Hình ảnh]" : message, // Display original message with @"title"
+        'image_path': imagePath,
+      });
+      _isLoading = true;
+      _isCancelled = false;
+      _selectedImage = null; // Clear image after send
+    });
+    _scrollToBottom();
+
+    try {
+      // Pass recent conversation context into the Agentic Harness (Groq Tool Calling)
+      final historySlice = _chatHistory
+          .where((m) => (m['message']?.toString() ?? '').isNotEmpty)
+          .toList();
+      final recent = historySlice.length > 8
+          ? historySlice.sublist(historySlice.length - 8)
+          : historySlice;
+      final recentFormatted = recent
+          .map((m) => {
+                'role': (m['role'] ?? 'user').toString(),
+                'message': (m['message'] ?? '').toString(),
+              })
+          .toList();
+
+      final agentRes = await _aiService.sendAgentMessage(
+        processedMessage,
+        sessionId: _currentSessionId,
+        displayMessage: message,
+        recentHistory: recentFormatted,
+        shouldCancel: () => _isCancelled,
+      );
+
+      final footerParts = <String>[];
+      if (agentRes.actions.isNotEmpty) {
+        footerParts.add('\n\n---\n_Đã thực hiện: ${agentRes.actions.join(' • ')}_');
+      }
+      if (agentRes.citations.isNotEmpty) {
+        final citedNames = agentRes.citations.map((n) => '`${n.title}`').join(', ');
+        footerParts.add('\n_Nguồn: $citedNames _');
+      }
+      final fullMessage = '${agentRes.answer}${footerParts.join()}';
+
+      if (mounted) {
+        setState(() {
+          _chatHistory.add({
+            'role': 'model',
+            'message': fullMessage,
+          });
+        });
+      }
+
+      // Auto rename session if it's "Đoạn chat mới" using the first user message
+      // Find current session title to match default
+      final currentSession = _sessions.firstWhere((s) => s['id'] == _currentSessionId, orElse: () => {});
+      final currentTitle = currentSession['title'] as String?;
+      
+      if ((currentTitle == 'Đoạn chat mới' || currentTitle == 'Đoạn chat cũ') && message.isNotEmpty) {
+        // Generate a title from the user message (max 50 chars for better context)
+        String newTitle = message.split('\n').first.trim();
+        if (newTitle.length > 50) {
+          newTitle = '${newTitle.substring(0, 50).trim()}...';
+        }
+        
+        // Capitalize first letter
+        if (newTitle.isNotEmpty) {
+          newTitle = newTitle[0].toUpperCase() + newTitle.substring(1);
+        }
+
+        await _aiService.renameChatSession(_currentSessionId!, newTitle);
+         _loadSessions(); // Refresh UI title silently
+      }
+
+    } catch (e) {
+      if (e.toString().contains('Cancelled by user')) {
+        return; // Ignore cancellation error
+      }
+      if (mounted) {
+        AppSnackBar.error(context, 'Lỗi: $e');
+        setState(() {
+           _chatHistory.add({
+            'role': 'model',
+            'message': 'Đã xảy ra lỗi khi kết nối với Groq AI.',
+          });
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isLoading = false);
+        _scrollToBottom();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _authService.removeListener(_handleAuthChange);
+    _scrollController.removeListener(_scrollListener);
+    _textController.dispose();
+    _scrollController.dispose();
+    _textFocusNode.dispose();
+    _mentionOverlay?.remove();
+    _mentionOverlay = null;
+    super.dispose();
+  }
+
+  // === @ Mention Handling ===
+
+  void _onTextChanged(String text) {
+    // Only show suggestions for summary and noteExpert modes
+    if (_selectedMode != AiMode.summary && 
+        _selectedMode != AiMode.noteExpert) {
+      if (_showMentionSuggestions) {
+        _hideMentionOverlay();
+      }
+      return;
+    }
+
+    // Find the last @ in text
+    final lastAtIndex = text.lastIndexOf('@');
+    if (lastAtIndex == -1) {
+      if (_showMentionSuggestions) {
+        _hideMentionOverlay();
+      }
+      return;
+    }
+
+    // Check if @ is followed by search query
+    final afterAt = text.substring(lastAtIndex + 1);
+    
+    // If there's a space after @, hide suggestions
+    if (afterAt.contains(' ')) {
+      if (_showMentionSuggestions) {
+        _hideMentionOverlay();
+      }
+      return;
+    }
+
+    // Search notes with the query after @
+    _searchNotesForMention(afterAt);
+  }
+
+  Future<void> _searchNotesForMention(String query) async {
+    try {
+      final notes = await _aiService.searchNotes(query);
+      
+      if (mounted) {
+        setState(() {
+          _mentionSuggestions = notes.take(5).toList(); // Limit to 5 suggestions
+          _currentMentionQuery = query;
+        });
+
+        if (_mentionSuggestions.isNotEmpty) {
+          _showMentionOverlay();
+        } else {
+          _hideMentionOverlay();
+        }
+      }
+    } catch (e) {
+      // Silently fail - don't interrupt user typing
+    }
+  }
+
+  void _showMentionOverlay() {
+    if (_mentionOverlay != null || !mounted) return;
+
+    _showMentionSuggestions = true;
+
+    _mentionOverlay = OverlayEntry(
+      builder: (context) => Positioned(
+        bottom: MediaQuery.of(context).viewInsets.bottom + 240, // Higher above keyboard to avoid blocking input
+        left: 16,
+        right: 16,
+        child: Material(
+          elevation: 8,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            constraints: const BoxConstraints(maxHeight: 200),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: Theme.of(context).colorScheme.outlineVariant,
+              ),
+            ),
+            child: ListView.separated(
+              shrinkWrap: true,
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              itemCount: _mentionSuggestions.length,
+              separatorBuilder: (context, index) => Divider(
+                height: 1,
+                color: Theme.of(context).colorScheme.outlineVariant,
+              ),
+              itemBuilder: (context, index) {
+                final note = _mentionSuggestions[index];
+                final title = note['title'] ?? 'Không có tiêu đề';
+                final content = note['content'] ?? '';
+                final preview = content.length > 50 
+                    ? '${content.substring(0, 50)}...' 
+                    : content;
+
+                return ListTile(
+                  dense: true,
+                  leading: Icon(
+                    Icons.note_outlined,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                  title: Text(
+                    title,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: preview.isNotEmpty
+                      ? Text(
+                          preview,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                        )
+                      : null,
+                  onTap: () => _onNoteMentionSelected(note),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+
+    Overlay.of(context).insert(_mentionOverlay!);
+  }
+
+  void _hideMentionOverlay() {
+    _mentionOverlay?.remove();
+    _mentionOverlay = null;
+    _showMentionSuggestions = false;
+    setState(() {
+      _mentionSuggestions = [];
+      _currentMentionQuery = '';
+    });
+  }
+
+  void _onNoteMentionSelected(Map<String, dynamic> note) {
+    final text = _textController.text;
+    final lastAtIndex = text.lastIndexOf('@');
+    
+    if (lastAtIndex != -1) {
+      final noteTitle = note['title'] ?? 'Không có tiêu đề';
+      final noteContent = note['content'] ?? '';
+      
+      // Store note content for later processing when sending message
+      _mentionedNotes[noteTitle] = noteContent;
+      if (note['id'] != null) {
+        _mentionedNoteIds[noteTitle] = note['id'] as int;
+      }
+      
+      // Replace @query with just @"note_title" - don't insert the content
+      final beforeAt = text.substring(0, lastAtIndex);
+      final afterAtQuery = text.substring(lastAtIndex);
+      final spaceIndex = afterAtQuery.indexOf(' ');
+      final afterMention = spaceIndex != -1 ? afterAtQuery.substring(spaceIndex) : '';
+      
+      final newText = '$beforeAt@"$noteTitle"$afterMention';
+      
+      _textController.text = newText;
+      _textController.selection = TextSelection.fromPosition(
+        TextPosition(offset: (beforeAt.length + noteTitle.length + 3).toInt()), // +3 for @""
+      );
+    }
+
+    _hideMentionOverlay();
+    _textFocusNode.requestFocus();
+  }
+
+  void _showAttachmentOptions() {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (context) {
+        return SafeArea(
+          child: Wrap(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.photo_library),
+                title: const Text('Thư viện'),
+                onTap: () {
+                  Navigator.pop(context);
+                  _pickImage(ImageSource.gallery);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.camera_alt),
+                title: const Text('Camera'),
+                onTap: () {
+                  Navigator.pop(context);
+                  _pickImage(ImageSource.camera);
+                },
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  void _showModeSelection() {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (context) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(16.0),
+                child: Text('Chọn chế độ AI', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+              ),
+              _buildModeItem(AiMode.chat, 'Trò chuyện', Icons.chat_bubble_outline),
+              _buildModeItem(AiMode.solve, 'Giải bài', Icons.calculate_outlined),
+              _buildModeItem(AiMode.solveAdvanced, 'Giải bài chuyên sâu', Icons.school_outlined),
+              _buildModeItem(AiMode.summary, 'Tóm tắt ghi chú', Icons.summarize_outlined),
+              _buildModeItem(AiMode.noteExpert, 'Chuyên gia Ghi chú', Icons.psychology_outlined),
+              _buildModeItem(AiMode.translate, 'Dịch thuật', Icons.translate_outlined),
+              const SizedBox(height: 16),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildModeItem(AiMode mode, String title, IconData icon) {
+    bool isSelected = _selectedMode == mode;
+    return ListTile(
+      leading: Icon(icon, color: isSelected ? Theme.of(context).colorScheme.primary : null),
+      title: Text(title, style: TextStyle(
+        color: isSelected ? Theme.of(context).colorScheme.primary : null,
+        fontWeight: isSelected ? FontWeight.bold : null,
+      )),
+      trailing: isSelected ? Icon(Icons.check, color: Theme.of(context).colorScheme.primary) : null,
+      onTap: () {
+        setState(() => _selectedMode = mode);
+        Navigator.pop(context);
+      },
+    );
+  }
+
+  String _getModeName(AiMode mode) {
+    switch (mode) {
+      case AiMode.chat: return 'Trò chuyện';
+      case AiMode.solve: return 'Giải bài';
+      case AiMode.solveAdvanced: return 'Giải bài chuyên sâu';
+      case AiMode.summary: return 'Tóm tắt';
+      case AiMode.noteExpert: return 'Chuyên gia Ghi chú';
+      case AiMode.translate: return 'Dịch thuật';
+      case AiMode.companion: return 'Bạn đồng hành';
+      case AiMode.suggest: return 'Gợi ý từ';
+    }
+  }
+
+  IconData _getModeIcon(AiMode mode) {
+    switch (mode) {
+      case AiMode.chat: return Icons.chat_bubble_outline;
+      case AiMode.solve: return Icons.calculate_outlined;
+      case AiMode.solveAdvanced: return Icons.school_outlined;
+      case AiMode.summary: return Icons.summarize_outlined;
+      case AiMode.noteExpert: return Icons.psychology_outlined;
+      case AiMode.translate: return Icons.translate_outlined;
+      case AiMode.companion: return Icons.auto_awesome;
+      case AiMode.suggest: return Icons.lightbulb_outline;
+    }
+  }
+
+  // === Smart Edit Logic ===
+
+  Future<void> _applySuggestion(int noteId, String original, String replacement) async {
+    try {
+      final noteService = LocalDatabaseService();
+      final note = await noteService.getNoteById(noteId);
+      
+      if (note == null) {
+        AppSnackBar.error(context, 'Không tìm thấy ghi chú gốc!');
+        return;
+      }
+
+      if (note.content == null) return;
+
+      // Perform replacement
+      // Use replaceFirst to change only the targeted instance
+      // We assume the AI provides enough context or the user applies linearly.
+      // Ideally, specific indices would be better, but text matching is safer for "fuzzy" AI context.
+      
+      if (!note.content!.contains(original)) {
+        AppSnackBar.error(context, 'Không tìm thấy đoạn văn bản gốc trong ghi chú. Có thể ghi chú đã thay đổi.');
+        return;
+      }
+
+      final newContent = note.content!.replaceFirst(original, replacement);
+      
+      // Update note
+      final updatedNote = note.copyWith(
+        content: newContent,
+        updatedAt: DateTime.now(),
+      );
+      
+      await noteService.upsertNote(updatedNote, isSynced: false);
+      
+      AppSnackBar.success(context, 'Đã áp dụng sửa đổi thành công!');
+      
+      // Update local cache if needed, though mentions are only for sending
+      if (_mentionedNotes.containsKey(note.title)) {
+        _mentionedNotes[note.title] = newContent;
+      }
+
+    } catch (e) {
+      AppSnackBar.error(context, 'Lỗi khi áp dụng: $e');
+    }
+  }
+
+  Widget _buildSuggestionCard(dynamic suggestion, ThemeData theme) {
+    if (suggestion is! Map) return const SizedBox.shrink();
+    
+    final original = suggestion['original'] ?? '';
+    final replacement = suggestion['replacement'] ?? '';
+    final reason = suggestion['reason'] ?? '';
+    final type = suggestion['type'] ?? 'improvement';
+    final isCritical = type == 'critical';
+
+    // Try to find target note ID
+    // We use the most recently mentioned note as the target context
+    // This assumes the AI conversation is about the last mentioned note
+    final int? targetNoteId = _mentionedNoteIds.isNotEmpty ? _mentionedNoteIds.values.last : null;
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      color: theme.colorScheme.surface,
+      elevation: 2,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: isCritical ? theme.colorScheme.error : theme.colorScheme.primary.withOpacity(0.3),
+          width: 1,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  isCritical ? Icons.warning_amber_rounded : Icons.info_outline_rounded,
+                  size: 16,
+                  color: isCritical ? theme.colorScheme.error : theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    reason,
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      color: isCritical ? theme.colorScheme.error : theme.colorScheme.primary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const Divider(height: 16),
+            const Text('Gốc:', style: TextStyle(fontSize: 12, color: Colors.grey)),
+            Text(
+              original,
+              style: TextStyle(
+                color: theme.colorScheme.onSurface,
+                decoration: TextDecoration.lineThrough,
+                decorationColor: Colors.red.withOpacity(0.5),
+                decorationThickness: 2,
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text('Đề xuất:', style: TextStyle(fontSize: 12, color: Colors.grey)),
+            Text(
+              replacement,
+              style: TextStyle(
+                color: Colors.green[700],
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.icon(
+                onPressed: targetNoteId == null 
+                    ? null 
+                    : () => _applySuggestion(targetNoteId, original, replacement),
+                icon: const Icon(Icons.check, size: 16),
+                label: const Text('Áp dụng'),
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: theme.colorScheme.primaryContainer,
+                  foregroundColor: theme.colorScheme.onPrimaryContainer,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // Helper method to build text with highlight support for ==text==
+  Widget _buildMessageContent(String message, bool isUser, ThemeData theme) {
+    // 1. Try to parse as JSON for Smart Suggestions (Only for Model)
+    if (!isUser && message.trim().startsWith('[') && message.trim().endsWith(']')) {
+      try {
+        // Clean markdown code blocks if present (sometimes AI wraps JSON in ```json ... ```)
+        String cleanJson = message;
+        if (cleanJson.contains('```json')) {
+          cleanJson = cleanJson.replaceAll('```json', '').replaceAll('```', '');
+        } else if (cleanJson.contains('```')) {
+          cleanJson = cleanJson.replaceAll('```', '');
+        }
+        
+        final List<dynamic> suggestions = jsonDecode(cleanJson);
+        if (suggestions.isNotEmpty && suggestions[0] is Map) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '🔎 Đã phân tích và tìm thấy ${suggestions.length} đề xuất sửa đổi:',
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: theme.colorScheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 12),
+              ...suggestions.map((s) => _buildSuggestionCard(s, theme)).toList(),
+            ],
+          );
+        }
+      } catch (e) {
+        // Not legitimate JSON or error parsing, fall through to normal text
+      }
+    }
+
+    // Process ==text== highlighting
+    final pattern = RegExp(r'==([^=]+)==');
+    final matches = pattern.allMatches(message);
+    
+    if (matches.isEmpty) {
+      // No highlights, use regular MarkdownBody
+      return MarkdownBody(
+        data: message,
+        selectable: true,
+        styleSheet: MarkdownStyleSheet(
+          p: TextStyle(
+            color: isUser
+                ? theme.colorScheme.onPrimaryContainer
+                : theme.colorScheme.onSurfaceVariant,
+          ),
+          code: TextStyle(
+            backgroundColor: isUser 
+               ? Colors.black.withOpacity(0.1) 
+               : Colors.white.withOpacity(0.1),
+            fontFamily: 'monospace',
+          ),
+          codeblockDecoration: BoxDecoration(
+            color: isUser
+                ? Colors.black.withOpacity(0.1)
+                : Colors.black.withOpacity(0.05),
+            borderRadius: BorderRadius.circular(8),
+          ),
+        ),
+      );
+    }
+    
+    // Has highlights - need custom rendering
+    final List<TextSpan> spans = [];
+    int lastIndex = 0;
+    
+    for (final match in matches) {
+      // Add text before highlight
+      if (match.start > lastIndex) {
+        final beforeText = message.substring(lastIndex, match.start);
+        spans.add(TextSpan(
+          text: beforeText,
+          style: TextStyle(
+            color: isUser
+                ? theme.colorScheme.onPrimaryContainer
+                : theme.colorScheme.onSurfaceVariant,
+          ),
+        ));
+      }
+      
+      // Add highlighted text
+      final highlightedText = match.group(1) ?? '';
+      spans.add(TextSpan(
+        text: highlightedText,
+        style: TextStyle(
+          backgroundColor: theme.colorScheme.primary.withOpacity(0.3),
+          color: isUser
+              ? theme.colorScheme.onPrimaryContainer
+              : theme.colorScheme.onSurfaceVariant,
+          fontWeight: FontWeight.w600,
+        ),
+      ));
+      
+      lastIndex = match.end;
+    }
+    
+    // Add remaining text
+    if (lastIndex < message.length) {
+      final remainingText = message.substring(lastIndex);
+      spans.add(TextSpan(
+        text: remainingText,
+        style: TextStyle(
+          color: isUser
+              ? theme.colorScheme.onPrimaryContainer
+              : theme.colorScheme.onSurfaceVariant,
+        ),
+      ));
+    }
+    
+    return SelectableText.rich(
+      TextSpan(children: spans),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    
+    return Scaffold(
+      key: _scaffoldKey,
+      drawer: Drawer(
+        child: Column(
+          children: [
+            DrawerHeader(
+              decoration: BoxDecoration(
+                color: theme.colorScheme.primaryContainer,
+              ),
+              child: Center(
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.history_edu, size: 32, color: theme.colorScheme.onPrimaryContainer),
+                    const SizedBox(width: 12),
+                    Text(
+                      'Lịch sử Chat',
+                      style: theme.textTheme.headlineSmall?.copyWith(
+                        color: theme.colorScheme.onPrimaryContainer,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: FilledButton.tonalIcon(
+                onPressed: () {
+                  Navigator.pop(context); // Close drawer
+                  _createNewSession();
+                },
+                icon: const Icon(Icons.add_comment_outlined),
+                label: const Text('Cuộc trò chuyện mới'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(50),
+                ),
+              ),
+            ),
+            
+            const Divider(),
+            
+            Expanded(
+              child: _sessions.isEmpty
+                  ? Center(child: Text('Chưa có lịch sử trò chuyện', style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.outline)))
+                  : ListView.builder(
+                      itemCount: _sessions.length,
+                      itemBuilder: (context, index) {
+                        final session = _sessions[index];
+                        final isSelected = session['id'] == _currentSessionId;
+                        
+                        return Dismissible(
+                          key: Key('session_${session['id']}'),
+                          direction: DismissDirection.endToStart,
+                          background: Container(
+                            alignment: Alignment.centerRight,
+                            padding: const EdgeInsets.only(right: 20),
+                            color: theme.colorScheme.errorContainer,
+                            child: Icon(Icons.delete_outline, color: theme.colorScheme.onErrorContainer),
+                          ),
+                          confirmDismiss: (direction) async {
+                            return await showDialog(
+                              context: context,
+                              builder: (context) => AlertDialog(
+                                title: const Text('Xóa cuộc trò chuyện?'),
+                                content: const Text('Bạn có chắc muốn xóa cuộc hội thoại này không?'),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(context, false),
+                                    child: const Text('Hủy'),
+                                  ),
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(context, true),
+                                    child: const Text('Xóa'),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                          onDismissed: (direction) {
+                            _deleteSession(session['id']);
+                          },
+                          child: ListTile(
+                            leading: Icon(
+                              Icons.chat_bubble_outline,
+                              color: isSelected ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant,
+                            ),
+                            title: Text(
+                              session['title'] ?? 'Đoạn chat',
+                              style: TextStyle(
+                                fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                                color: isSelected ? theme.colorScheme.primary : theme.colorScheme.onSurface,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            selected: isSelected,
+                            selectedTileColor: theme.colorScheme.primaryContainer.withOpacity(0.1),
+                            onTap: () {
+                              if (!isSelected) {
+                                _switchSession(session['id']);
+                              } else {
+                                Navigator.pop(context);
+                              }
+                            },
+                            onLongPress: () {
+                              _renameSession(session['id'], session['title']);
+                            },
+                            trailing: IconButton(
+                              icon: Icon(Icons.delete_outline, 
+                                size: 20,
+                                color: theme.colorScheme.onSurfaceVariant.withOpacity(0.7),
+                              ),
+                              onPressed: () {
+                                showDialog(
+                                  context: context,
+                                  builder: (context) => AlertDialog(
+                                    title: const Text('Xóa cuộc trò chuyện?'),
+                                    content: const Text('Bạn có chắc muốn xóa cuộc hội thoại này không? Hành động này không thể hoàn tác.'),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () => Navigator.pop(context),
+                                        child: const Text('Hủy'),
+                                      ),
+                                      TextButton(
+                                        onPressed: () {
+                                          Navigator.pop(context);
+                                          _deleteSession(session['id']);
+                                        },
+                                        child: const Text('Xóa', style: TextStyle(color: Colors.red)),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      appBar: AppBar(
+        title: Column(
+          children: [
+            const Text('Trợ lý AI'),
+            Text('Tự động công cụ • Groq', style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.primary)),
+          ],
+        ),
+        centerTitle: true,
+        leading: Padding(
+          padding: const EdgeInsets.all(8.0),
+          child: Container(
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceVariant,
+              shape: BoxShape.circle,
+            ),
+            child: IconButton(
+              icon: const Icon(Icons.menu),
+              onPressed: () {
+                 _scaffoldKey.currentState?.openDrawer();
+              },
+            ),
+          ),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Hỏi kho ghi chú (RAG có trích dẫn)',
+            icon: const Icon(Icons.manage_search),
+            onPressed: _openRagCitationSheet,
+          ),
+        ],
+      ),
+      body: Stack(
+        children: [
+          Column(
+            children: [
+              // Chat Area
+              Expanded(
+                child: _chatHistory.isEmpty
+                    ? Center(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.auto_awesome,
+                              size: 64,
+                              color: theme.colorScheme.primary.withOpacity(0.5),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              'Bắt đầu ${_getModeName(_selectedMode).toLowerCase()} với Groq AI',
+                              style: TextStyle(
+                                fontSize: 18,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : ListView.builder(
+                        controller: _scrollController,
+                        padding: const EdgeInsets.only(left: 16, right: 16, top: 16, bottom: 8),
+                        itemCount: _chatHistory.length + (_isLoading ? 1 : 0),
+                        itemBuilder: (context, index) {
+                          if (index == _chatHistory.length) {
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8.0),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Container(
+                                  margin: const EdgeInsets.only(bottom: 12),
+                                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.surfaceVariant,
+                                    borderRadius: const BorderRadius.only(
+                                      topLeft: Radius.circular(20),
+                                      topRight: Radius.circular(20),
+                                      bottomLeft: Radius.zero,
+                                      bottomRight: Radius.circular(20),
+                                    ),
+                                  ),
+                                  child: TypingIndicator(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }
+
+                          final chat = _chatHistory[index];
+                          final isUser = chat['role'] == 'user';
+
+                          return Align(
+                            alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+                            child: Container(
+                              margin: const EdgeInsets.only(bottom: 12),
+                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                              constraints: BoxConstraints(
+                                maxWidth: MediaQuery.of(context).size.width * 0.85,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isUser
+                                    ? theme.colorScheme.primaryContainer
+                                    : theme.colorScheme.surfaceVariant,
+                                borderRadius: BorderRadius.only(
+                                  topLeft: const Radius.circular(20),
+                                  topRight: const Radius.circular(20),
+                                  bottomLeft: isUser ? const Radius.circular(20) : Radius.zero,
+                                  bottomRight: isUser ? Radius.zero : const Radius.circular(20),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (chat['image_path'] != null && File(chat['image_path']).existsSync())
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 8.0),
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(12),
+                                        child: ConstrainedBox(
+                                          constraints: const BoxConstraints(maxHeight: 200),
+                                          child: Image.file(
+                                            File(chat['image_path']),
+                                            fit: BoxFit.cover,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  _buildMessageContent(
+                                    chat['message'] ?? '',
+                                    isUser,
+                                    theme,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+              
+              // Image Preview
+              if (_selectedImage != null)
+                Container(
+                  height: 100,
+                  padding: const EdgeInsets.all(8),
+                  alignment: Alignment.centerLeft,
+                  child: Stack(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Image.file(File(_selectedImage!.path), height: 80, width: 80, fit: BoxFit.cover),
+                      ),
+                      Positioned(
+                        top: 0,
+                        right: 0,
+                        child: InkWell(
+                          onTap: () => setState(() => _selectedImage = null),
+                          child: Container(
+                            decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+                            child: const Icon(Icons.close, color: Colors.white, size: 20),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+
+
+              // Language Selector for Translate Mode
+              if (_selectedMode == AiMode.translate)
+                Container(
+                  height: 48,
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surface,
+                    border: Border(top: BorderSide(color: theme.colorScheme.outlineVariant.withOpacity(0.5))),
+                  ),
+                  child: ListView.separated(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    scrollDirection: Axis.horizontal,
+                    itemCount: _languages.length,
+                    separatorBuilder: (context, index) => const SizedBox(width: 8),
+                    itemBuilder: (context, index) {
+                      final lang = _languages[index];
+                      final isSelected = lang == _targetLanguage;
+                      return ChoiceChip(
+                        label: Text(lang),
+                        selected: isSelected,
+                        onSelected: (selected) {
+                          if (selected) setState(() => _targetLanguage = lang);
+                        },
+                        selectedColor: theme.colorScheme.primaryContainer,
+                        labelStyle: TextStyle(
+                          color: isSelected ? theme.colorScheme.onPrimaryContainer : theme.colorScheme.onSurface,
+                          fontWeight: isSelected ? FontWeight.bold : null,
+                        ),
+                        showCheckmark: false,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        visualDensity: VisualDensity.compact,
+                      );
+                    },
+                  ),
+                ),
+
+              // Input Bar
+              Container(
+                padding: const EdgeInsets.all(8.0),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surface,
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withOpacity(0.05),
+                      offset: const Offset(0, -2),
+                      blurRadius: 4,
+                    ),
+                  ],
+                ),
+                child: SafeArea(
+                  child: Row(
+                    children: [
+                      // Add Button (Attachments)
+                      IconButton(
+                        onPressed: _showAttachmentOptions,
+                        icon: const Icon(Icons.add_circle_outline),
+                        tooltip: 'Thêm ảnh',
+                      ),
+                      
+                      // Text Input
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          decoration: BoxDecoration(
+                            color: theme.colorScheme.surfaceVariant,
+                            borderRadius: BorderRadius.circular(24),
+                          ),
+                          child: TextField(
+                            controller: _textController,
+                            focusNode: _textFocusNode,
+                            onChanged: _onTextChanged,
+                            onSubmitted: (_) => _sendMessage(),
+                            maxLines: 5,
+                            minLines: 1,
+                            decoration: InputDecoration(
+                              hintText: _selectedMode == AiMode.chat 
+                                  ? 'Nhập tin nhắn...' 
+                                  : (_selectedMode == AiMode.summary || 
+                                     _selectedMode == AiMode.noteExpert)
+                                      ? 'Nhập yêu cầu hoặc gõ @ để chọn ghi chú...'
+                                      : _selectedMode == AiMode.translate 
+                                          ? 'Nhập văn bản cần dịch sang $_targetLanguage...'
+                                          : 'Nhập yêu cầu ${_getModeName(_selectedMode).toLowerCase()}...',
+                              border: InputBorder.none,
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                            ),
+                          ),
+                        ),
+                      ),
+                      
+                      const SizedBox(width: 8),
+                      
+                      // Send / Stop Button
+                      IconButton.filled(
+                        onPressed: _isLoading ? _cancelGeneration : _sendMessage,
+                        icon: Icon(_isLoading ? Icons.stop_rounded : Icons.send),
+                        tooltip: _isLoading ? 'Dừng' : 'Gửi',
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          // Scroll to Bottom Button (Centered with better hit testing)
+          if (_showScrollToBottom)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 85 + MediaQuery.of(context).padding.bottom,
+              child: Center(
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: _scrollToBottom,
+                    borderRadius: BorderRadius.circular(30),
+                    child: Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surface.withOpacity(0.9),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: theme.colorScheme.primary.withOpacity(0.2)),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withOpacity(0.15),
+                            blurRadius: 10,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: Icon(
+                        Icons.keyboard_double_arrow_down,
+                        color: theme.colorScheme.primary,
+                        size: 28,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}

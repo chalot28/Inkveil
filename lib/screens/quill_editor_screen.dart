@@ -1,0 +1,1220 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_quill/flutter_quill.dart';
+import '../models/note.dart';
+import '../models/note_revision.dart';
+import '../models/note_template.dart';
+import '../services/ai_service.dart';
+import '../services/duplicate_detector.dart';
+import '../services/encryption_service.dart';
+import '../services/local_database_service.dart';
+import '../services/math_notes_parser.dart';
+import '../services/sync_service.dart';
+import '../services/wiki_link_parser.dart';
+import '../theme/m3e_tokens.dart';
+import '../widgets/app_snackbar.dart';
+import '../widgets/gemini_companion_overlay.dart';
+import '../widgets/m3e_loading_indicator.dart';
+import '../widgets/time_machine_sheet.dart';
+import 'gemini_screen.dart';
+import 'sketch_canvas_screen.dart';
+
+class QuillEditorScreen extends StatefulWidget {
+  final Note? note;
+  final bool embedded;
+  final VoidCallback? onSavedInWorkspace;
+
+  const QuillEditorScreen({
+    super.key,
+    this.note,
+    this.embedded = false,
+    this.onSavedInWorkspace,
+  });
+
+  @override
+  State<QuillEditorScreen> createState() => _QuillEditorScreenState();
+}
+
+class _QuillEditorScreenState extends State<QuillEditorScreen> {
+  final SyncService _syncService = SyncService();
+  final AiService _aiService = AiService();
+  final LocalDatabaseService _localDb = LocalDatabaseService();
+
+  late TextEditingController _titleController;
+  late QuillController _quillController;
+  final FocusNode _editorFocusNode = FocusNode();
+
+  bool _isSaving = false;
+  bool _hasChanges = false;
+  bool _isCompanionOpen = false;
+  bool _isAiProcessing = false;
+  OverlayEntry? _selectionOverlay;
+  final GlobalKey _editorAreaKey = GlobalKey();
+  Offset? _pointerDownPos;
+  int _pointerDownButtons = 0;
+
+  String? _password;
+  String? _passwordHash;
+  bool _isPinned = false;
+  bool _isVault = false;
+  List<String> _tags = [];
+
+  MathEvalResult? _liveMathResult;
+  List<Note> _allNotes = [];
+  List<Note> _backlinks = [];
+  List<DuplicateCandidate> _duplicates = [];
+
+  bool get _isMobilePlatform => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+  bool get _isEditing => widget.note?.id != null;
+  bool get _isLocked =>
+      (_passwordHash != null && _passwordHash!.isNotEmpty) ||
+      (_password != null && _password!.isNotEmpty);
+  bool get _aiBlocked => _isVault || _isLocked;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleController = TextEditingController(text: widget.note?.title ?? '');
+    _password = widget.note?.password;
+    _passwordHash = widget.note?.passwordHash;
+    _isPinned = widget.note?.isPinned ?? false;
+    _isVault = widget.note?.isVault ?? false;
+    _tags = List<String>.from(widget.note?.tags ?? const []);
+
+    _loadContent();
+    _loadLinksContext();
+
+    _titleController.addListener(_onTextChanged);
+    _quillController.document.changes.listen((_) => _onTextChanged());
+    _quillController.addListener(_onSelectionChanged);
+  }
+
+  void _loadContent() {
+    final content = widget.note?.content ?? '';
+    Document doc;
+    if (content.isEmpty) {
+      doc = Document();
+    } else {
+      try {
+        final List<dynamic> json = jsonDecode(content);
+        doc = Document.fromJson(json);
+      } catch (_) {
+        doc = Document()..insert(0, content);
+      }
+    }
+    _quillController = QuillController(
+      document: doc,
+      selection: const TextSelection.collapsed(offset: 0),
+    );
+  }
+
+  Future<void> _loadLinksContext() async {
+    try {
+      final notes = await _localDb.getAllNotes();
+      if (!mounted) return;
+      setState(() {
+        _allNotes = notes;
+        if (widget.note != null) {
+          _backlinks = WikiLinkParser.findBacklinks(
+            targetNote: widget.note!,
+            allNotes: notes,
+          );
+        }
+      });
+    } catch (_) {}
+  }
+
+  void _onTextChanged() {
+    _evaluateCurrentLineMath();
+    if (!_aiBlocked && _allNotes.isNotEmpty) {
+      final matches = DuplicateDetector.findSimilarNotes(
+        draftTitle: _titleController.text,
+        draftContent: _quillController.document.toPlainText(),
+        existingNotes: _allNotes,
+        excludeNoteId: widget.note?.id,
+      );
+      if (matches.length != _duplicates.length) {
+        setState(() => _duplicates = matches);
+      }
+    }
+    if (!_hasChanges) {
+      setState(() => _hasChanges = true);
+    }
+  }
+
+  void _onSelectionChanged() {
+    if (_quillController.selection.isCollapsed) {
+      _removeSelectionOverlay();
+      _evaluateCurrentLineMath();
+    }
+  }
+
+  void _removeSelectionOverlay() {
+    _selectionOverlay?.remove();
+    _selectionOverlay = null;
+  }
+
+  void _handleEditorPointerUp(PointerUpEvent event) {
+    if (_isMobilePlatform) return; // Mobile uses unified contextMenuBuilder (no Copy/Paste conflict)
+    // Only show floating palette on primary (left) button drag; right-click opens contextMenuBuilder.
+    if (_pointerDownButtons != kPrimaryMouseButton) {
+      _removeSelectionOverlay();
+      return;
+    }
+    final downPos = _pointerDownPos ?? event.position;
+    if (!_quillController.selection.isCollapsed) {
+      _showSelectionOverlayAt(downPos, event.position);
+      return;
+    }
+    // Fallback to microtask (instant, does not wait for next vsync/cursor-blink frame)
+    Future.microtask(() {
+      if (!mounted) return;
+      if (_quillController.selection.isCollapsed) {
+        _removeSelectionOverlay();
+      } else {
+        _showSelectionOverlayAt(downPos, event.position);
+      }
+    });
+  }
+
+  Widget _buildCompactPaletteWidget(ColorScheme colorScheme, {bool showClose = true}) {
+    const textColors = <({String label, String? hex, Color color})>[
+      (label: 'Mặc định', hex: null, color: Colors.transparent),
+      (label: 'Đỏ', hex: '#EF4444', color: Color(0xFFEF4444)),
+      (label: 'Cam', hex: '#F97316', color: Color(0xFFF97316)),
+      (label: 'Vàng', hex: '#EAB308', color: Color(0xFFEAB308)),
+      (label: 'Xanh lá', hex: '#10B981', color: Color(0xFF10B981)),
+      (label: 'Xanh dương', hex: '#3B82F6', color: Color(0xFF3B82F6)),
+      (label: 'Tím', hex: '#6366F1', color: Color(0xFF6366F1)),
+    ];
+
+    const highlightColors = <({String label, String? hex, Color color})>[
+      (label: 'Bỏ nền', hex: null, color: Colors.transparent),
+      (label: 'Vàng', hex: '#FEF08A', color: Color(0xFFFEF08A)),
+      (label: 'Xanh lá', hex: '#BBF7D0', color: Color(0xFFBBF7D0)),
+      (label: 'Xanh dương', hex: '#BFDBFE', color: Color(0xFFBFDBFE)),
+      (label: 'Tím', hex: '#DDD6FE', color: Color(0xFFDDD6FE)),
+      (label: 'Hồng', hex: '#FBCFE8', color: Color(0xFFFBCFE8)),
+    ];
+
+    void applyAttr(String key, String? hex) {
+      _quillController.formatSelection(Attribute.fromKeyValue(key, hex));
+    }
+
+    return Container(
+      width: 280,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              _miniFormatBtn(
+                icon: Icons.format_bold,
+                onTap: () => _quillController.formatSelection(Attribute.bold),
+              ),
+              _miniFormatBtn(
+                icon: Icons.format_italic,
+                onTap: () => _quillController.formatSelection(Attribute.italic),
+              ),
+              _miniFormatBtn(
+                icon: Icons.format_underline,
+                onTap: () => _quillController.formatSelection(Attribute.underline),
+              ),
+              const SizedBox(width: 4),
+              ...textColors.map(
+                (c) => Padding(
+                  padding: const EdgeInsets.only(right: 5),
+                  child: Tooltip(
+                    message: 'Chữ ${c.label}',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => applyAttr('color', c.hex),
+                      child: Container(
+                        width: 20,
+                        height: 20,
+                        decoration: BoxDecoration(
+                          color: c.hex == null ? colorScheme.surface : c.color,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: colorScheme.outline.withValues(alpha: 0.45)),
+                        ),
+                        child: c.hex == null
+                            ? Icon(Icons.format_color_reset, size: 12, color: colorScheme.onSurfaceVariant)
+                            : null,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Text(
+                'Nền:',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: colorScheme.onSurfaceVariant),
+              ),
+              const SizedBox(width: 8),
+              ...highlightColors.map(
+                (c) => Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Tooltip(
+                    message: 'Nền ${c.label}',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => applyAttr('background', c.hex),
+                      child: Container(
+                        width: 22,
+                        height: 20,
+                        decoration: BoxDecoration(
+                          color: c.hex == null ? colorScheme.surface : c.color,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: colorScheme.outline.withValues(alpha: 0.4)),
+                        ),
+                        child: c.hex == null
+                            ? Icon(Icons.block, size: 12, color: colorScheme.onSurfaceVariant)
+                            : null,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (showClose) ...[
+                const Spacer(),
+                InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: _removeSelectionOverlay,
+                  child: Padding(
+                    padding: const EdgeInsets.all(2),
+                    child: Icon(Icons.close, size: 16, color: colorScheme.onSurfaceVariant),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUnifiedContextMenu(BuildContext context, QuillRawEditorState rawEditorState) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final anchors = rawEditorState.contextMenuAnchors;
+    final buttons = AdaptiveTextSelectionToolbar.getAdaptiveButtons(
+      context,
+      rawEditorState.contextMenuButtonItems,
+    ).toList();
+
+    // On Desktop or when cursor is collapsed (e.g. Paste only), show clean native context menu
+    if (!_isMobilePlatform || _quillController.selection.isCollapsed) {
+      return AdaptiveTextSelectionToolbar(anchors: anchors, children: buttons);
+    }
+
+    return TextSelectionToolbar(
+      anchorAbove: anchors.primaryAnchor,
+      anchorBelow: anchors.secondaryAnchor ?? anchors.primaryAnchor,
+      toolbarBuilder: (ctx, child) => Material(
+        elevation: 8,
+        borderRadius: BorderRadius.circular(16),
+        color: colorScheme.surfaceContainerHigh,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 300),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.35)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                child,
+                Divider(height: 1, color: colorScheme.outlineVariant.withValues(alpha: 0.3)),
+                _buildCompactPaletteWidget(colorScheme, showClose: false),
+              ],
+            ),
+          ),
+        ),
+      ),
+      children: buttons,
+    );
+  }
+
+  void _showSelectionOverlayAt(Offset startPos, Offset endPos) {
+    _removeSelectionOverlay();
+    final overlay = Overlay.of(context);
+    final screenSize = MediaQuery.of(context).size;
+    final colorScheme = Theme.of(context).colorScheme;
+
+    final editorBox = _editorAreaKey.currentContext?.findRenderObject() as RenderBox?;
+    final editorTop = editorBox != null ? editorBox.localToGlobal(Offset.zero).dy : 180.0;
+    final editorBottom = editorBox != null ? editorTop + editorBox.size.height : screenSize.height - 24.0;
+
+    final selectionTopY = startPos.dy < endPos.dy ? startPos.dy : endPos.dy;
+    final selectionBottomY = startPos.dy > endPos.dy ? startPos.dy : endPos.dy;
+    final centerX = (startPos.dx + endPos.dx) / 2;
+
+    const double popupWidth = 280;
+    const double popupHeight = 84;
+    const double gap = 16;
+
+    final double left = (centerX - popupWidth / 2).clamp(12.0, screenSize.width - popupWidth - 12.0);
+
+    // Prefer placing above selectionTopY if it fits cleanly inside editor bounds;
+    // otherwise flip below selectionBottomY so it never overlaps the toolbar or highlighted text.
+    double top = selectionTopY - popupHeight - gap;
+    if (top < editorTop + 4) {
+      top = selectionBottomY + gap;
+    }
+    top = top.clamp(editorTop + 4, (editorBottom - popupHeight - 8).clamp(editorTop + 4, screenSize.height));
+
+    _selectionOverlay = OverlayEntry(
+      builder: (ctx) => Positioned(
+        left: left,
+        top: top,
+        child: Material(
+          elevation: 8,
+          borderRadius: BorderRadius.circular(16),
+          color: colorScheme.surfaceContainerHigh,
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.35)),
+            ),
+            child: _buildCompactPaletteWidget(colorScheme, showClose: true),
+          ),
+        ),
+      ),
+    );
+    overlay.insert(_selectionOverlay!);
+  }
+
+  Widget _miniFormatBtn({required IconData icon, required VoidCallback onTap}) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(6),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.all(4),
+        child: Icon(icon, size: 16),
+      ),
+    );
+  }
+
+  void _evaluateCurrentLineMath() {
+    final plain = _quillController.document.toPlainText();
+    final offset = _quillController.selection.baseOffset.clamp(0, plain.length);
+    final before = plain.substring(0, offset);
+    final lineStart = before.lastIndexOf('\n') + 1;
+    final lineEndRaw = plain.indexOf('\n', offset);
+    final lineEnd = lineEndRaw == -1 ? plain.length : lineEndRaw;
+    final currentLine = plain.substring(lineStart, lineEnd);
+    final eval = MathNotesParser.evaluateLine(currentLine);
+
+    if (eval?.formatted != _liveMathResult?.formatted) {
+      setState(() => _liveMathResult = eval);
+    }
+  }
+
+  void _insertMathResult() {
+    if (_liveMathResult == null) return;
+    final offset = _quillController.selection.baseOffset;
+    _quillController.document.insert(offset, ' ${_liveMathResult!.formatted}');
+    _quillController.updateSelection(
+      TextSelection.collapsed(offset: offset + _liveMathResult!.formatted.length + 1),
+      ChangeSource.local,
+    );
+    setState(() => _liveMathResult = null);
+  }
+
+  @override
+  void dispose() {
+    _removeSelectionOverlay();
+    _titleController.dispose();
+    _quillController.removeListener(_onSelectionChanged);
+    _quillController.dispose();
+    _editorFocusNode.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveNote() async {
+    final title = _titleController.text.trim();
+    final plainText = _quillController.document.toPlainText().trim();
+
+    if (title.isEmpty && plainText.isEmpty) {
+      AppSnackBar.warning(context, 'Vui lòng nhập tiêu đề hoặc nội dung');
+      return;
+    }
+
+    setState(() => _isSaving = true);
+    try {
+      final jsonContent = jsonEncode(_quillController.document.toDelta().toJson());
+      final now = DateTime.now();
+
+      final noteToSave = Note(
+        id: widget.note?.id,
+        title: title.isEmpty ? 'Không có tiêu đề' : title,
+        content: jsonContent,
+        createdAt: widget.note?.createdAt ?? now,
+        updatedAt: now,
+        password: _password,
+        passwordHash: _passwordHash,
+        isFavorite: widget.note?.isFavorite ?? false,
+        isPinned: _isPinned,
+        isVault: _isVault,
+        tags: _tags,
+        userId: widget.note?.userId,
+      );
+
+      if (_isEditing && widget.note != null) {
+        await _localDb.saveNoteRevision(NoteRevision(
+          noteId: widget.note!.id!,
+          title: widget.note!.title,
+          content: widget.note!.content,
+          label: 'Trước khi lưu',
+          savedAt: DateTime.now(),
+        ));
+      }
+
+      await _syncService.saveNote(noteToSave, isNew: !_isEditing);
+
+      if (mounted) {
+        AppSnackBar.success(context, 'Đã lưu & mã hóa XChaCha20');
+        if (widget.embedded) {
+          widget.onSavedInWorkspace?.call();
+        } else {
+          Navigator.pop(context, true);
+        }
+      }
+    } catch (e) {
+      if (mounted) AppSnackBar.error(context, 'Lỗi khi lưu: $e');
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  Future<void> _openSketchCanvas() async {
+    final result = await Navigator.push<SketchResult>(
+      context,
+      MaterialPageRoute(builder: (_) => const SketchCanvasScreen()),
+    );
+    if (result != null && mounted) {
+      final idx = _quillController.selection.baseOffset.clamp(0, _quillController.document.length - 1);
+      if (result.recognizedText != null && result.recognizedText!.isNotEmpty) {
+        _quillController.document.insert(idx, '${result.recognizedText} ');
+      } else if (result.imagePath != null) {
+        _quillController.document.insert(idx, '\n[Bản phác thảo]: ${result.imagePath}\n');
+      }
+      setState(() => _hasChanges = true);
+    }
+  }
+
+  Future<void> _openTimeMachine() async {
+    if (!_isEditing || widget.note?.id == null) {
+      AppSnackBar.info(context, 'Hãy lưu ghi chú ít nhất 1 lần để có lịch sử phiên bản');
+      return;
+    }
+    final revisions = await _localDb.getNoteRevisions(widget.note!.id!);
+    if (!mounted) return;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => TimeMachineSheet(
+        revisions: revisions,
+        currentPlainText: _quillController.document.toPlainText(),
+        onRestore: (rev) {
+          setState(() {
+            _titleController.text = rev.title;
+            Document doc;
+            try {
+              final decoded = jsonDecode(rev.content);
+              doc = decoded is List ? Document.fromJson(decoded) : (Document()..insert(0, rev.content));
+            } catch (_) {
+              doc = Document()..insert(0, rev.content);
+            }
+            _quillController = QuillController(
+              document: doc,
+              selection: const TextSelection.collapsed(offset: 0),
+            );
+            _hasChanges = true;
+          });
+          AppSnackBar.success(context, 'Đã khôi phục phiên bản "${rev.label}"');
+        },
+      ),
+    );
+  }
+
+  void _showLockDialog() {
+    final passwordController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(_isLocked ? 'Quản lý khóa ghi chú' : 'Khóa ghi chú (PBKDF2)'),
+        content: TextField(
+          controller: passwordController,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'Mật khẩu mới (để trống để gỡ khóa)',
+            border: OutlineInputBorder(),
+          ),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Hủy')),
+          FilledButton(
+            onPressed: () {
+              final raw = passwordController.text;
+              setState(() {
+                if (raw.isEmpty) {
+                  _password = null;
+                  _passwordHash = null;
+                } else {
+                  _password = null; // Never store plaintext once hashed
+                  _passwordHash = PasswordHasher.hashPassword(raw);
+                  _isCompanionOpen = false;
+                }
+                _hasChanges = true;
+              });
+              Navigator.pop(ctx);
+              AppSnackBar.info(
+                context,
+                _isLocked ? 'Đã bật khóa PBKDF2 + Sinh trắc học' : 'Đã gỡ khóa ghi chú',
+              );
+            },
+            child: const Text('Áp dụng'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showAddTagDialog() {
+    final tagController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Thêm thẻ #tag'),
+        content: TextField(
+          controller: tagController,
+          decoration: const InputDecoration(
+            hintText: 'ví dụ: pc, dự-án, prompt',
+            prefixText: '#',
+            border: OutlineInputBorder(),
+          ),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Hủy')),
+          FilledButton(
+            onPressed: () {
+              final clean = tagController.text.trim().replaceAll('#', '').toLowerCase();
+              if (clean.isNotEmpty && !_tags.contains(clean)) {
+                setState(() {
+                  _tags.add(clean);
+                  _hasChanges = true;
+                });
+              }
+              Navigator.pop(ctx);
+            },
+            child: const Text('Thêm'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showWikiLinkPicker() {
+    final candidates = _allNotes.where((n) => n.id != widget.note?.id && !n.isVault).toList();
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Liên kết tới ghi chú [[...]]', style: Theme.of(ctx).textTheme.headlineSmall),
+              const SizedBox(height: 10),
+              if (candidates.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('Chưa có ghi chú nào khác để liên kết.'),
+                )
+              else
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: candidates.length,
+                    itemBuilder: (_, i) {
+                      final target = candidates[i];
+                      return ListTile(
+                        leading: const Icon(Icons.article_outlined),
+                        title: Text(target.title),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          final idx = _quillController.selection.baseOffset;
+                          _quillController.document.insert(idx, '[[${target.title}]] ');
+                        },
+                      );
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _insertTemplateDialog() {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.all(16),
+          children: NoteTemplate.presets
+              .map(
+                (t) => ListTile(
+                  leading: Text(t.icon, style: const TextStyle(fontSize: 20)),
+                  title: Text(t.name),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    final idx = _quillController.selection.baseOffset;
+                    _quillController.document.insert(idx, '\n${t.content}');
+                  },
+                ),
+              )
+              .toList(),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _runInlineAiAction(String actionLabel, String instruction) async {
+    if (_aiBlocked) {
+      AppSnackBar.warning(context, 'Ghi chú Vault/Khóa được cô lập hoàn toàn khỏi AI');
+      return;
+    }
+
+    final sel = _quillController.selection;
+    final fullText = _quillController.document.toPlainText();
+    final hasSelection = !sel.isCollapsed && sel.end <= fullText.length;
+    final targetText = hasSelection ? fullText.substring(sel.start, sel.end) : fullText;
+
+    if (targetText.trim().isEmpty) {
+      AppSnackBar.warning(context, 'Chưa có nội dung để AI xử lý');
+      return;
+    }
+
+    setState(() => _isAiProcessing = true);
+    try {
+      final result = await _aiService.sendMessage(
+        '$instruction\n\nNội dung:\n$targetText',
+        mode: AiMode.noteExpert,
+      );
+      if (!mounted) return;
+      if (hasSelection) {
+        _quillController.replaceText(
+          sel.start,
+          sel.end - sel.start,
+          result.trim(),
+          null,
+        );
+      } else {
+        final endIdx = _quillController.document.length - 1;
+        _quillController.document.insert(endIdx, '\n\n--- ✦ AI ($actionLabel) ---\n${result.trim()}\n');
+      }
+      AppSnackBar.success(context, 'AI đã hoàn tất: $actionLabel');
+    } catch (e) {
+      if (mounted) AppSnackBar.error(context, 'Lỗi AI: $e');
+    } finally {
+      if (mounted) setState(() => _isAiProcessing = false);
+    }
+  }
+
+  Future<void> _autoTagWithAi() async {
+    if (_aiBlocked) {
+      AppSnackBar.warning(context, 'Không thể Auto-Tag ghi chú Vault/Khóa');
+      return;
+    }
+    setState(() => _isAiProcessing = true);
+    try {
+      final draft = Note(
+        title: _titleController.text,
+        content: _quillController.document.toPlainText(),
+        createdAt: DateTime.now(),
+        updatedAt: DateTime.now(),
+        isVault: _isVault,
+        passwordHash: _passwordHash,
+        password: _password,
+      );
+      final suggested = await _aiService.autoTagNote(draft);
+      if (mounted && suggested.isNotEmpty) {
+        setState(() {
+          for (final t in suggested) {
+            if (!_tags.contains(t)) _tags.add(t);
+          }
+          _hasChanges = true;
+        });
+        AppSnackBar.success(context, 'AI đã gắn ${suggested.length} thẻ');
+      }
+    } finally {
+      if (mounted) setState(() => _isAiProcessing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final isWide = MediaQuery.of(context).size.width >= 900;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_isEditing ? 'Chỉnh sửa' : 'Ghi chú'),
+        actions: [
+          if (!_aiBlocked)
+            IconButton(
+              tooltip: 'Trợ lý AI',
+              icon: Icon(
+                _isCompanionOpen ? Icons.auto_awesome : Icons.auto_awesome_outlined,
+                color: _isCompanionOpen ? M3ETokens.aiIndigo : null,
+              ),
+              onPressed: () => setState(() => _isCompanionOpen = !_isCompanionOpen),
+            ),
+          PopupMenuButton<String>(
+            tooltip: 'Tùy chọn ghi chú',
+            icon: Icon(
+              (_isVault || _isLocked) ? Icons.shield : Icons.more_vert,
+              color: (_isVault || _isLocked) ? M3ETokens.vaultSafeEmerald : null,
+            ),
+            onSelected: (value) {
+              switch (value) {
+                case 'pin':
+                  setState(() {
+                    _isPinned = !_isPinned;
+                    _hasChanges = true;
+                  });
+                case 'vault':
+                  setState(() {
+                    _isVault = !_isVault;
+                    if (_isVault) _isCompanionOpen = false;
+                    _hasChanges = true;
+                  });
+                case 'lock':
+                  _showLockDialog();
+                case 'tag':
+                  _showAddTagDialog();
+                case 'autotag':
+                  _autoTagWithAi();
+                case 'history':
+                  _openTimeMachine();
+                case 'sketch':
+                  _openSketchCanvas();
+              }
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'pin',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(_isPinned ? Icons.push_pin : Icons.push_pin_outlined),
+                  title: Text(_isPinned ? 'Bỏ ghim' : 'Ghim lên đầu'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'vault',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(
+                    _isVault ? Icons.shield : Icons.shield_outlined,
+                    color: _isVault ? M3ETokens.vaultSafeEmerald : null,
+                  ),
+                  title: Text(_isVault ? 'Tắt chế độ Vault' : 'Đưa vào Vault (Chặn AI)'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'lock',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(_isLocked ? Icons.lock : Icons.lock_open_outlined),
+                  title: Text(_isLocked ? 'Quản lý khóa' : 'Khóa ghi chú'),
+                ),
+              ),
+              const PopupMenuDivider(),
+              const PopupMenuItem(
+                value: 'tag',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.label_outline),
+                  title: Text('Thêm #tag'),
+                ),
+              ),
+              if (!_aiBlocked)
+                const PopupMenuItem(
+                  value: 'autotag',
+                  child: ListTile(
+                    dense: true,
+                    leading: Icon(Icons.auto_awesome_outlined),
+                    title: Text('Tự gắn thẻ bằng AI'),
+                  ),
+                ),
+              const PopupMenuItem(
+                value: 'history',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.history),
+                  title: Text('Time Machine (Lịch sử)'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'sketch',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.draw_outlined),
+                  title: Text('Phác thảo vẽ tay'),
+                ),
+              ),
+            ],
+          ),
+          if (_isSaving)
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: M3ELoadingIndicator(size: 20),
+            )
+          else
+            IconButton(
+              tooltip: 'Lưu ghi chú',
+              icon: const Icon(Icons.check),
+              onPressed: _saveNote,
+            ),
+        ],
+      ),
+      body: Row(
+        children: [
+          Expanded(
+            flex: 3,
+            child: Stack(
+              children: [
+                Column(
+                  children: [
+                    if (_aiBlocked)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                        color: M3ETokens.vaultSafeEmerald.withValues(alpha: 0.14),
+                        child: const Row(
+                          children: [
+                            Icon(Icons.shield, size: 15, color: M3ETokens.vaultSafeEmerald),
+                            SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Chế độ Zero-Knowledge: Ghi chú này bị cấm tuyệt đối gửi cho AI.',
+                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                      child: TextField(
+                        controller: _titleController,
+                        style: Theme.of(context).textTheme.headlineSmall,
+                        decoration: const InputDecoration(
+                          hintText: 'Tiêu đề ghi chú...',
+                          border: InputBorder.none,
+                        ),
+                      ),
+                    ),
+                    if (_tags.isNotEmpty) _buildTagsBar(colorScheme),
+                    if (_duplicates.isNotEmpty)
+                      Container(
+                        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: M3ETokens.vaultOpenAmber.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.content_copy_outlined, size: 16, color: M3ETokens.vaultOpenAmber),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Có thể trùng với "${_duplicates.first.note.title}" (${(_duplicates.first.similarity * 100).round()}%)',
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(builder: (_) => QuillEditorScreen(note: _duplicates.first.note)),
+                                );
+                              },
+                              child: const Text('Xem'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (_liveMathResult != null) _buildMathBanner(colorScheme),
+                    _buildActionRibbon(colorScheme),
+                    QuillSimpleToolbar(
+                      controller: _quillController,
+                      config: const QuillSimpleToolbarConfig(
+                        multiRowsDisplay: false,
+                        showAlignmentButtons: false,
+                        showBackgroundColorButton: true,
+                        showColorButton: true,
+                        showFontFamily: false,
+                        showFontSize: false,
+                        showSubscript: false,
+                        showSuperscript: false,
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      key: _editorAreaKey,
+                      child: Listener(
+                        onPointerDown: (e) {
+                          _pointerDownPos = e.position;
+                          _pointerDownButtons = e.buttons;
+                          _removeSelectionOverlay();
+                        },
+                        onPointerUp: _handleEditorPointerUp,
+                        child: QuillEditor.basic(
+                          controller: _quillController,
+                          focusNode: _editorFocusNode,
+                          config: QuillEditorConfig(
+                            contextMenuBuilder: _buildUnifiedContextMenu,
+                            padding: EdgeInsets.fromLTRB(
+                              16,
+                              12,
+                              16,
+                              (_isCompanionOpen && !isWide) ? 160 : 96,
+                            ),
+                            placeholder: 'Bắt đầu viết... (bấm / cho lệnh nhanh, [[ để nối link, = để tính toán)',
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (_backlinks.isNotEmpty) _buildBacklinksFooter(colorScheme),
+                  ],
+                ),
+                if (!isWide && _isCompanionOpen && !_aiBlocked)
+                  GeminiCompanionOverlay(
+                    currentContent: _quillController.document.toPlainText(),
+                    currentTitle: _titleController.text,
+                    isOpen: _isCompanionOpen,
+                    onToggle: () => setState(() => _isCompanionOpen = !_isCompanionOpen),
+                    onTranscriptReady: (text) {
+                      final idx = _quillController.selection.baseOffset
+                          .clamp(0, _quillController.document.length - 1);
+                      _quillController.document.insert(idx, '$text ');
+                      _quillController.updateSelection(
+                        TextSelection.collapsed(offset: idx + text.length + 1),
+                        ChangeSource.local,
+                      );
+                      setState(() => _hasChanges = true);
+                    },
+                  ),
+              ],
+            ),
+          ),
+          if (isWide && _isCompanionOpen && !_aiBlocked)
+            SizedBox(
+              width: 340,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: colorScheme.surfaceContainerLow,
+                  border: Border(left: BorderSide(color: colorScheme.outlineVariant.withValues(alpha: 0.3))),
+                ),
+                child: Column(
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.auto_awesome, color: M3ETokens.aiIndigo),
+                      title: const Text('AI Companion (Split-View)', style: TextStyle(fontWeight: FontWeight.w600)),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: () => setState(() => _isCompanionOpen = false),
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: GeminiScreen(
+                        initialNote: {
+                          'title': _titleController.text,
+                          'content': _quillController.document.toPlainText(),
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTagsBar(ColorScheme colorScheme) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            ..._tags.map(
+              (tag) => Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: InputChip(
+                  label: Text('#$tag', style: const TextStyle(fontSize: 12)),
+                  onDeleted: () => setState(() {
+                    _tags.remove(tag);
+                    _hasChanges = true;
+                  }),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ),
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.add, size: 15),
+              label: const Text('Tag', style: TextStyle(fontSize: 12)),
+              onPressed: _showAddTagDialog,
+              visualDensity: VisualDensity.compact,
+            ),
+            if (!_aiBlocked) ...[
+              const SizedBox(width: 6),
+              ActionChip(
+                avatar: const Icon(Icons.auto_awesome, size: 15, color: M3ETokens.aiIndigo),
+                label: const Text('Auto-Tag', style: TextStyle(fontSize: 12)),
+                onPressed: _isAiProcessing ? null : _autoTagWithAi,
+                visualDensity: VisualDensity.compact,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMathBanner(ColorScheme colorScheme) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: M3ETokens.aiIndigo.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.calculate_outlined, size: 18, color: M3ETokens.aiIndigo),
+          const SizedBox(width: 8),
+          Text(
+            'Math Notes: = ${_liveMathResult!.formatted}',
+            style: M3ETokens.monoStyle(fontSize: 13, fontWeight: FontWeight.w700, color: M3ETokens.aiIndigo),
+          ),
+          const Spacer(),
+          TextButton(
+            onPressed: _insertMathResult,
+            child: const Text('Chèn kết quả'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActionRibbon(ColorScheme colorScheme) {
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+        child: Row(
+          children: [
+            ActionChip(
+              avatar: const Icon(Icons.link, size: 15),
+              label: const Text('[[ Nối note', style: TextStyle(fontSize: 12)),
+              visualDensity: VisualDensity.compact,
+              onPressed: _showWikiLinkPicker,
+            ),
+            if (!_aiBlocked) ...[
+              const SizedBox(width: 6),
+              ActionChip(
+                label: const Text('Viết lại', style: TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                onPressed: _isAiProcessing
+                    ? null
+                    : () => _runInlineAiAction('Viết lại', 'Hãy viết lại đoạn văn sau cho chuyên nghiệp, rõ ràng và mạch lạc hơn:'),
+              ),
+              const SizedBox(width: 6),
+              ActionChip(
+                label: const Text('Tóm tắt', style: TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                onPressed: _isAiProcessing
+                    ? null
+                    : () => _runInlineAiAction('Tóm tắt', 'Hãy tóm tắt nội dung sau thành các gạch đầu dòng ngắn gọn:'),
+              ),
+              const SizedBox(width: 6),
+              ActionChip(
+                label: const Text('To-do', style: TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                onPressed: _isAiProcessing
+                    ? null
+                    : () => _runInlineAiAction('To-do', 'Hãy chuyển nội dung sau thành danh sách việc cần làm (checklist):'),
+              ),
+            ],
+            if (_isAiProcessing)
+              const Padding(
+                padding: EdgeInsets.only(left: 10),
+                child: M3ELoadingIndicator(size: 18, color: M3ETokens.aiIndigo),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBacklinksFooter(ColorScheme colorScheme) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerLow,
+        border: Border(top: BorderSide(color: colorScheme.outlineVariant.withValues(alpha: 0.3))),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Được nhắc đến trong (${_backlinks.length})',
+            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: colorScheme.primary),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            children: _backlinks
+                .map(
+                  (b) => ActionChip(
+                    avatar: const Icon(Icons.subdirectory_arrow_right, size: 14),
+                    label: Text(b.title, style: const TextStyle(fontSize: 12)),
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => QuillEditorScreen(note: b)),
+                      );
+                    },
+                  ),
+                )
+                .toList(),
+          ),
+        ],
+      ),
+    );
+  }
+}
