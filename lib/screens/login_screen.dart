@@ -84,9 +84,12 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
         Navigator.of(context).pop(true);
       } else {
         setState(() {
-          _errorMessage = _isLogin 
-            ? 'Đăng nhập thất bại. Vui lòng kiểm tra lại.'
-            : 'Đăng ký thất bại. Tên người dùng có thể đã tồn tại.';
+          final serverMsg = _authService.lastAuthError;
+          _errorMessage = (serverMsg != null && serverMsg.isNotEmpty)
+              ? serverMsg
+              : (_isLogin
+                  ? 'Đăng nhập thất bại. Vui lòng kiểm tra lại.'
+                  : 'Đăng ký thất bại. Tên người dùng có thể đã tồn tại.');
           _isLoading = false;
         });
       }

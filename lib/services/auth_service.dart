@@ -301,4 +301,5 @@ class AuthService extends ChangeNotifier {
   }
 
   bool get isLoggedIn => _currentUser != null;
+  String? get lastAuthError => _workerClient.lastAuthError;
 }

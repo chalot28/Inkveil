@@ -23,6 +23,7 @@ class WorkerApiClient {
 
   final FlutterSecureStorage _secureStorage = const FlutterSecureStorage();
   final Uuid _uuid = const Uuid();
+  String? lastAuthError;
 
   String get baseUrl {
     if (_envWorkerUrl.isNotEmpty) {
@@ -116,6 +117,7 @@ class WorkerApiClient {
     required String password,
     String? email,
   }) async {
+    lastAuthError = null;
     final res = await sendSignedRequest(
       method: 'POST',
       path: '/api/auth/register',
@@ -132,6 +134,14 @@ class WorkerApiClient {
       if (token != null) await saveToken(token);
       return data;
     }
+    try {
+      final err = jsonDecode(res.body);
+      lastAuthError = (err is Map && err['error'] != null)
+          ? err['error'].toString()
+          : 'Lỗi đăng ký (${res.statusCode})';
+    } catch (_) {
+      lastAuthError = 'Lỗi đăng ký (${res.statusCode})';
+    }
     return null;
   }
 
@@ -139,6 +149,7 @@ class WorkerApiClient {
     required String username,
     required String password,
   }) async {
+    lastAuthError = null;
     final res = await sendSignedRequest(
       method: 'POST',
       path: '/api/auth/login',
@@ -150,6 +161,14 @@ class WorkerApiClient {
       final token = data['token'] as String?;
       if (token != null) await saveToken(token);
       return data;
+    }
+    try {
+      final err = jsonDecode(res.body);
+      lastAuthError = (err is Map && err['error'] != null)
+          ? err['error'].toString()
+          : 'Lỗi đăng nhập (${res.statusCode})';
+    } catch (_) {
+      lastAuthError = 'Lỗi đăng nhập (${res.statusCode})';
     }
     return null;
   }
