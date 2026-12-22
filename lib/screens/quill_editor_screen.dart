@@ -18,6 +18,7 @@ import '../theme/m3e_tokens.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/gemini_companion_overlay.dart';
 import '../widgets/m3e_loading_indicator.dart';
+import '../widgets/quill_table_embed.dart';
 import '../widgets/time_machine_sheet.dart';
 import 'gemini_screen.dart';
 import 'sketch_canvas_screen.dart';
@@ -46,6 +47,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   late TextEditingController _titleController;
   late QuillController _quillController;
   final FocusNode _editorFocusNode = FocusNode();
+  final TableInteractionGuard _tableGuard = TableInteractionGuard();
 
   bool _isSaving = false;
   bool _hasChanges = false;
@@ -127,7 +129,19 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     } catch (_) {}
   }
 
+  bool _isNormalizingTables = false;
+
   void _onTextChanged() {
+    if (!_isNormalizingTables) {
+      _isNormalizingTables = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        try {
+          if (mounted) ensureTableBlockIsolation(_quillController);
+        } finally {
+          _isNormalizingTables = false;
+        }
+      });
+    }
     _evaluateCurrentLineMath();
     if (!_aiBlocked && _allNotes.isNotEmpty) {
       final matches = DuplicateDetector.findSimilarNotes(
@@ -436,10 +450,12 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _quillController.removeListener(_onSelectionChanged);
     _quillController.dispose();
     _editorFocusNode.dispose();
+    _tableGuard.dispose();
     super.dispose();
   }
 
   Future<void> _saveNote() async {
+    _tableGuard.flushActiveTable();
     final title = _titleController.text.trim();
     final plainText = _quillController.document.toPlainText().trim();
 
@@ -814,6 +830,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                   _openTimeMachine();
                 case 'sketch':
                   _openSketchCanvas();
+                case 'table':
+                  _showInsertTableDialog();
               }
             },
             itemBuilder: (_) => [
@@ -868,6 +886,14 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                   dense: true,
                   leading: Icon(Icons.history),
                   title: Text('Time Machine (Lịch sử)'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'table',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.table_chart_outlined),
+                  title: Text('Chèn bảng'),
                 ),
               ),
               const PopupMenuItem(
@@ -971,21 +997,54 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                           _pointerDownPos = e.position;
                           _pointerDownButtons = e.buttons;
                           _removeSelectionOverlay();
+                          // When the user clicks outside any table cell into
+                          // QuillEditor prose, immediately unfocus the table
+                          // cell so its TextInputConnection closes before
+                          // QuillRawEditor opens its own.
+                          final insideTable =
+                              _tableGuard.consumePointerDownInTable();
+                          if (_tableGuard.isTableFocused && !insideTable) {
+                            _tableGuard.exitTableFocus(
+                              editorFocusNode: _editorFocusNode,
+                            );
+                          }
                         },
                         onPointerUp: _handleEditorPointerUp,
-                        child: QuillEditor.basic(
-                          controller: _quillController,
-                          focusNode: _editorFocusNode,
-                          config: QuillEditorConfig(
-                            contextMenuBuilder: _buildUnifiedContextMenu,
-                            padding: EdgeInsets.fromLTRB(
-                              18,
-                              8,
-                              18,
-                              (_isCompanionOpen && !isWide) ? 204 : 108,
-                            ),
-                            placeholder: 'Bắt đầu viết... (/ lệnh nhanh, [[ nối note, = tính toán)',
-                          ),
+                        child: ValueListenableBuilder<bool>(
+                          valueListenable: _tableGuard.isFocused,
+                          builder: (context, tableFocused, _) {
+                            return QuillEditor.basic(
+                              controller: _quillController,
+                              focusNode: _editorFocusNode,
+                              config: QuillEditorConfig(
+                                showCursor: !tableFocused,
+                                paintCursorAboveText: true,
+                                onTapDown: (_, _) =>
+                                    _tableGuard.handleEditorTapDown(),
+                                onTapUp: (_, _) =>
+                                    _tableGuard.handleEditorTapUp(),
+                                onKeyPressed: (_, _) =>
+                                    _tableGuard.isTableFocused
+                                        ? KeyEventResult.ignored
+                                        : null,
+                                embedBuilders: [
+                                  TableEmbedBuilder(
+                                    editorFocusNode: _editorFocusNode,
+                                    guard: _tableGuard,
+                                  ),
+                                ],
+                                contextMenuBuilder: _buildUnifiedContextMenu,
+                                padding: EdgeInsets.fromLTRB(
+                                  18,
+                                  8,
+                                  18,
+                                  (_isCompanionOpen && !isWide) ? 204 : 108,
+                                ),
+                                placeholder:
+                                    'Bắt đầu viết... (/ lệnh nhanh, [[ nối note, = tính toán)',
+                              ),
+                            );
+                          },
                         ),
                       ),
                     ),
@@ -1170,6 +1229,46 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     );
   }
 
+  void _showInsertTableDialog() {
+    const presets = [
+      (rows: 2, cols: 2, label: '2 × 2'),
+      (rows: 3, cols: 3, label: '3 × 3'),
+      (rows: 4, cols: 3, label: '4 × 3'),
+      (rows: 4, cols: 4, label: '4 × 4'),
+    ];
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Chèn bảng'),
+        content: Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: presets.map((p) {
+            return FilledButton.tonal(
+              style: FilledButton.styleFrom(shape: const StadiumBorder()),
+              onPressed: () {
+                Navigator.pop(ctx);
+                insertInteractiveTable(
+                  _quillController,
+                  rows: p.rows,
+                  cols: p.cols,
+                );
+                setState(() => _hasChanges = true);
+              },
+              child: Text(p.label),
+            );
+          }).toList(),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Hủy'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildActionRibbon(ColorScheme colorScheme) {
     final chipBg = colorScheme.surfaceContainerHighest.withValues(alpha: 0.55);
     return Align(
@@ -1187,6 +1286,16 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               shape: const StadiumBorder(),
               visualDensity: VisualDensity.compact,
               onPressed: _showWikiLinkPicker,
+            ),
+            const SizedBox(width: 8),
+            ActionChip(
+              avatar: const Icon(Icons.table_chart_outlined, size: 15),
+              label: const Text('Bảng', style: TextStyle(fontSize: 12)),
+              backgroundColor: chipBg,
+              side: BorderSide.none,
+              shape: const StadiumBorder(),
+              visualDensity: VisualDensity.compact,
+              onPressed: _showInsertTableDialog,
             ),
             if (!_aiBlocked) ...[
               const SizedBox(width: 8),
