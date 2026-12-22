@@ -53,7 +53,11 @@ class _NoteListScreenState extends State<NoteListScreen> {
   DateTime? _lastSyncTime;
   String _syncStatus = 'Chưa đồng bộ';
   DateTime? _lastUserActivityTime;
+  DateTime? _lastSyncAttemptTime;
   Timer? _syncTimer;
+  Timer? _debounceSyncTimer;
+  static const Duration _autoSyncCooldown = Duration(seconds: 30);
+  static const Duration _editDebounce = Duration(seconds: 15);
 
   SmartFilter _activeFilter = SmartFilter.all;
   String _searchQuery = '';
@@ -73,26 +77,42 @@ class _NoteListScreenState extends State<NoteListScreen> {
   void dispose() {
     _authService.removeListener(_loadNotesAndSync);
     _syncTimer?.cancel();
+    _debounceSyncTimer?.cancel();
     _searchController.dispose();
     super.dispose();
   }
 
   void _startSmartSyncTimer() {
-    _syncTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+    _syncTimer = Timer.periodic(const Duration(minutes: 2), (_) {
       _checkAndSync();
     });
   }
 
   void _checkAndSync() {
-    if (_lastUserActivityTime == null) return;
-    if (DateTime.now().difference(_lastUserActivityTime!).inMinutes >= 5) {
-      _loadNotesAndSync();
+    if (_lastUserActivityTime == null || _isSyncing) return;
+    if (DateTime.now().difference(_lastUserActivityTime!).inMinutes >= 2) {
+      _loadNotesAndSync(force: false);
       _lastUserActivityTime = null;
     }
   }
 
   void _updateUserActivity() {
     _lastUserActivityTime = DateTime.now();
+    _debounceSyncTimer?.cancel();
+    _debounceSyncTimer = Timer(_editDebounce, () {
+      if (mounted && !_isSyncing) {
+        _loadNotesAndSync(force: false);
+      }
+    });
+  }
+
+  Future<void> _reloadLocalNotes() async {
+    final localNotes = await _syncService.getAllNotes();
+    if (!mounted) return;
+    setState(() {
+      _notes = localNotes;
+      _isLoading = false;
+    });
   }
 
   Future<void> _loadSyncInfo() async {
@@ -105,7 +125,27 @@ class _NoteListScreenState extends State<NoteListScreen> {
     });
   }
 
-  Future<void> _loadNotesAndSync() async {
+  Future<void> _loadNotesAndSync({bool force = false}) async {
+    if (!mounted || _isSyncing) return;
+
+    // Always refresh local SQLite immediately so UI stays instant.
+    await _reloadLocalNotes();
+
+    final user = await _authService.getCurrentUser();
+    if (user == null) {
+      if (mounted) setState(() => _syncStatus = 'Chưa đăng nhập');
+      return;
+    }
+
+    // Respect cooldown on automatic/pull syncs to avoid hammering the Worker.
+    final now = DateTime.now();
+    if (!force &&
+        _lastSyncAttemptTime != null &&
+        now.difference(_lastSyncAttemptTime!) < _autoSyncCooldown) {
+      return;
+    }
+
+    _lastSyncAttemptTime = now;
     if (!mounted) return;
     setState(() {
       _isLoading = _notes.isEmpty;
@@ -114,22 +154,13 @@ class _NoteListScreenState extends State<NoteListScreen> {
     });
 
     try {
-      final localNotes = await _syncService.getAllNotes();
-      if (mounted) {
-        setState(() {
-          _notes = localNotes;
-          _isLoading = false;
-        });
-      }
-
       final syncResult = await _syncService.syncAll();
       if (syncResult.success) {
         HapticFeedback.lightImpact();
-        final updatedNotes = await _syncService.getAllNotes();
+        await _reloadLocalNotes();
         final lastSync = await SyncMetadata.getLastSyncTime();
         if (mounted) {
           setState(() {
-            _notes = updatedNotes;
             _lastSyncTime = lastSync;
             _syncStatus = 'Đã đồng bộ';
           });
@@ -426,31 +457,61 @@ class _NoteListScreenState extends State<NoteListScreen> {
             ),
           ),
           IconButton(
-            tooltip: 'Biểu đồ Tri thức (Graph)',
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => KnowledgeGraphScreen(notes: _notes)),
-              );
-            },
-            icon: const Icon(Icons.hub_outlined),
-          ),
-          IconButton(
-            tooltip: 'Xuất Markdown (.zip)',
-            onPressed: _exportMarkdownZip,
-            icon: const Icon(Icons.archive_outlined),
-          ),
-          IconButton(
             tooltip: 'Đồng bộ ngay',
-            onPressed: _isSyncing ? null : _loadNotesAndSync,
+            onPressed: _isSyncing ? null : () => _loadNotesAndSync(force: true),
             icon: _isSyncing
                 ? const M3ELoadingIndicator(size: 18)
-                : const Icon(Icons.sync),
+                : const Icon(Icons.sync_rounded),
           ),
-          IconButton(
-            tooltip: 'Mở Vault',
-            onPressed: widget.onOpenVault,
-            icon: Icon(Icons.lock_outline, color: colorScheme.onSurfaceVariant),
+          PopupMenuButton<String>(
+            tooltip: 'Thêm tùy chọn',
+            icon: Icon(Icons.more_vert_rounded, color: colorScheme.onSurfaceVariant),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+            ),
+            onSelected: (value) {
+              if (value == 'graph') {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => KnowledgeGraphScreen(notes: _notes),
+                  ),
+                );
+              } else if (value == 'export') {
+                _exportMarkdownZip();
+              } else if (value == 'vault') {
+                widget.onOpenVault?.call();
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'graph',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.hub_outlined, size: 20),
+                  title: Text('Biểu đồ Tri thức'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'export',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.archive_outlined, size: 20),
+                  title: Text('Xuất Markdown (.zip)'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'vault',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.lock_outline, size: 20),
+                  title: Text('Mở Vault'),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -463,11 +524,8 @@ class _NoteListScreenState extends State<NoteListScreen> {
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       child: Container(
         decoration: BoxDecoration(
-          color: colorScheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: colorScheme.outlineVariant.withValues(alpha: 0.4),
-          ),
+          color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(999),
         ),
         child: Row(
           children: [
@@ -505,15 +563,15 @@ class _NoteListScreenState extends State<NoteListScreen> {
   }
 
   Widget _buildFilterChips(ColorScheme colorScheme, List<String> tags) {
-    final chips = <({String label, IconData? icon, SmartFilter filter})>[
-      (label: 'Tất cả', icon: null, filter: SmartFilter.all),
-      (label: 'Đã ghim', icon: Icons.push_pin_outlined, filter: SmartFilter.pinned),
-      (label: 'Liên kết', icon: Icons.link, filter: SmartFilter.hasLinks),
-      ...tags.take(8).map((t) => (label: '#$t', icon: null, filter: SmartFilter.byTag(t))),
+    final chips = <({String label, SmartFilter filter})>[
+      (label: 'Tất cả', filter: SmartFilter.all),
+      (label: 'Đã ghim', filter: SmartFilter.pinned),
+      (label: 'Liên kết', filter: SmartFilter.hasLinks),
+      ...tags.take(8).map((t) => (label: '#$t', filter: SmartFilter.byTag(t))),
     ];
 
     return SizedBox(
-      height: 44,
+      height: 40,
       child: ListView.separated(
         padding: const EdgeInsets.symmetric(horizontal: 16),
         scrollDirection: Axis.horizontal,
@@ -527,36 +585,25 @@ class _NoteListScreenState extends State<NoteListScreen> {
             child: AnimatedContainer(
               duration: M3ETokens.springDuration,
               curve: M3ETokens.springCurve,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
               decoration: BoxDecoration(
-                color: selected ? colorScheme.primaryContainer : colorScheme.surfaceContainerLow,
+                color: selected
+                    ? colorScheme.primaryContainer
+                    : colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
                 borderRadius: BorderRadius.circular(
                   selected ? M3ETokens.chipSelectedRadius : M3ETokens.chipPillRadius,
                 ),
-                border: selected
-                    ? null
-                    : Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.35)),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (item.icon != null) ...[
-                    Icon(
-                      item.icon,
-                      size: 15,
-                      color: selected ? colorScheme.onPrimaryContainer : colorScheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  Text(
-                    item.label,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: selected ? colorScheme.onPrimaryContainer : colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
+              child: Text(
+                item.label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected
+                      ? colorScheme.onPrimaryContainer
+                      : colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
           );
@@ -598,58 +645,160 @@ class _NoteListScreenState extends State<NoteListScreen> {
       );
     }
 
-    return RefreshIndicator(
-      onRefresh: _loadNotesAndSync,
-      child: ListView.builder(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 120),
-        itemCount: visibleNotes.length,
-        itemBuilder: (context, index) => _buildNoteCard(visibleNotes[index], colorScheme, index),
+    return NotificationListener<OverscrollNotification>(
+      onNotification: (notification) {
+        if (!_isSyncing && notification.overscroll < -48) {
+          _loadNotesAndSync(force: true);
+        }
+        return false;
+      },
+      child: Stack(
+        children: [
+          ListView.builder(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 120),
+            itemCount: visibleNotes.length,
+            itemBuilder: (context, index) =>
+                _buildNoteCard(visibleNotes[index], colorScheme, index),
+          ),
+          if (_isSyncing)
+            Positioned(
+              top: 12,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: colorScheme.primaryContainer,
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.08),
+                        blurRadius: 12,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
+                  ),
+                  child: const M3ELoadingIndicator(size: 26),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
 
   Widget _buildNoteCard(Note note, ColorScheme colorScheme, int index) {
     final linkCount = WikiLinkParser.extractLinks(note.content).length;
-    return Card(
-      margin: const EdgeInsets.only(bottom: 12),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
-        onTap: () => _navigateToEditor(note: note),
-        onLongPress: () => _showNoteActions(note),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  if (note.isPinned) ...[
-                    Icon(Icons.push_pin, size: 16, color: colorScheme.primary),
-                    const SizedBox(width: 6),
-                  ],
-                  if (note.isLocked) ...[
-                    const Icon(Icons.lock, size: 16, color: M3ETokens.vaultSafeEmerald),
-                    const SizedBox(width: 6),
-                  ],
-                  Expanded(
-                    child: Text(
-                      note.title.isEmpty ? 'Không có tiêu đề' : note.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium,
+    return Dismissible(
+      key: ValueKey('note_${note.id ?? index}'),
+      direction: DismissDirection.endToStart,
+      confirmDismiss: (_) async {
+        await _deleteNote(note);
+        return false;
+      },
+      background: Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        alignment: Alignment.centerRight,
+        decoration: BoxDecoration(
+          color: colorScheme.errorContainer,
+          borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
+        ),
+        child: Icon(Icons.delete_outline_rounded, color: colorScheme.onErrorContainer),
+      ),
+      child: Card(
+        margin: const EdgeInsets.only(bottom: 12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
+          onTap: () => _navigateToEditor(note: note),
+          onLongPress: () => _showNoteActions(note),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    if (note.isPinned) ...[
+                      Icon(Icons.push_pin, size: 16, color: colorScheme.primary),
+                      const SizedBox(width: 6),
+                    ],
+                    if (note.isLocked) ...[
+                      const Icon(Icons.lock, size: 16, color: M3ETokens.vaultSafeEmerald),
+                      const SizedBox(width: 6),
+                    ],
+                    Expanded(
+                      child: Text(
+                        note.title.isEmpty ? 'Không có tiêu đề' : note.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
                     ),
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      note.isFavorite ? Icons.star : Icons.star_border,
-                      size: 20,
-                      color: note.isFavorite ? M3ETokens.vaultOpenAmber : colorScheme.outline,
+                    IconButton(
+                      icon: Icon(
+                        note.isFavorite ? Icons.star : Icons.star_border,
+                        size: 20,
+                        color: note.isFavorite ? M3ETokens.vaultOpenAmber : colorScheme.outline,
+                      ),
+                      onPressed: () => _toggleFavorite(note),
+                      visualDensity: VisualDensity.compact,
                     ),
-                    onPressed: () => _toggleFavorite(note),
-                    visualDensity: VisualDensity.compact,
-                  ),
-                ],
-              ),
+                    PopupMenuButton<String>(
+                      tooltip: 'Tùy chọn / Xóa',
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        Icons.more_horiz_rounded,
+                        size: 20,
+                        color: colorScheme.outline,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      onSelected: (value) {
+                        if (value == 'favorite') {
+                          _toggleFavorite(note);
+                        } else if (value == 'delete') {
+                          _deleteNote(note);
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        PopupMenuItem(
+                          value: 'favorite',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              note.isFavorite ? Icons.star_border : Icons.star,
+                              size: 20,
+                            ),
+                            title: Text(
+                              note.isFavorite ? 'Bỏ yêu thích' : 'Thêm yêu thích',
+                            ),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'delete',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              Icons.delete_outline_rounded,
+                              size: 20,
+                              color: colorScheme.error,
+                            ),
+                            title: Text(
+                              'Chuyển vào thùng rác',
+                              style: TextStyle(color: colorScheme.error),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               const SizedBox(height: 6),
               if (note.isLocked)
                 Text(
@@ -695,6 +844,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
           ),
         ),
       ),
+    ),
     ).animate().fadeIn(duration: 220.ms, delay: (index * 25).clamp(0, 200).ms).slideY(
           begin: 0.04,
           end: 0,
@@ -706,27 +856,37 @@ class _NoteListScreenState extends State<NoteListScreen> {
   void _showNoteActions(Note note) {
     showModalBottomSheet(
       context: context,
+      useRootNavigator: true,
+      showDragHandle: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(M3ETokens.bottomSheetRadius),
+        ),
+      ),
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(note.isFavorite ? Icons.star_border : Icons.star),
-              title: Text(note.isFavorite ? 'Bỏ yêu thích' : 'Thêm yêu thích'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _toggleFavorite(note);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline, color: Colors.red),
-              title: const Text('Chuyển vào thùng rác', style: TextStyle(color: Colors.red)),
-              onTap: () {
-                Navigator.pop(ctx);
-                _deleteNote(note);
-              },
-            ),
-          ],
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: Icon(note.isFavorite ? Icons.star_border : Icons.star),
+                title: Text(note.isFavorite ? 'Bỏ yêu thích' : 'Thêm yêu thích'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _toggleFavorite(note);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: Colors.red),
+                title: const Text('Chuyển vào thùng rác', style: TextStyle(color: Colors.red)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _deleteNote(note);
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );

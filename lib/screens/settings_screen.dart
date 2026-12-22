@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import '../models/user.dart';
 import '../providers/theme_provider.dart';
-import '../services/sync_service.dart';
 import '../services/ai_service.dart';
 import '../services/auth_service.dart';
-import '../models/user.dart';
+import '../services/sync_service.dart';
+import '../services/worker_api_client.dart';
+import '../theme/m3e_tokens.dart';
 import '../widgets/app_snackbar.dart';
+import '../widgets/m3e_loading_indicator.dart';
 import 'archive_screen.dart';
 import 'login_screen.dart';
 import 'vpn_settings_screen.dart';
@@ -23,19 +26,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final SyncService _syncService = SyncService();
   final AiService _aiService = AiService();
   final AuthService _authService = AuthService();
+  final WorkerApiClient _workerClient = WorkerApiClient();
+
   User? _currentUser;
   bool _isSyncing = false;
   DateTime? _lastSyncTime;
   bool _isColorPickerExpanded = false;
+  bool _isAiExpanded = false;
+
+  // Cloud Quota State
+  int? _usedBytes;
+  int _quotaBytes = 100 * 1024 * 1024;
+  bool _isLoadingQuota = false;
 
   // AI Settings State
-  String _apiKey = ''; 
-  String _selectedModel = AiService.modelFlash;
+  String _apiKey = '';
   bool _saveHistory = false;
   bool _isLoadingAiSettings = true;
   final TextEditingController _apiKeyController = TextEditingController();
-  String _groqApiKey = ''; 
+  String _groqApiKey = '';
   final TextEditingController _groqApiKeyController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitialData();
+  }
 
   @override
   void dispose() {
@@ -44,40 +60,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
-  @override
-  void initState() {
-    super.initState();
-    _loadInitialData();
-  }
-
   Future<void> _loadInitialData() async {
     _currentUser = await _authService.getCurrentUser();
     await _loadAiSettings();
+    await _fetchCloudQuota();
+  }
+
+  Future<void> _fetchCloudQuota() async {
+    if (_currentUser == null || !_workerClient.isConfigured) {
+      if (mounted) {
+        setState(() {
+          _usedBytes = null;
+          _isLoadingQuota = false;
+        });
+      }
+      return;
+    }
+
+    if (mounted) setState(() => _isLoadingQuota = true);
+    try {
+      final quota = await _workerClient.getQuota();
+      if (!mounted) return;
+      setState(() {
+        _usedBytes = (quota['used_bytes'] as num?)?.toInt() ?? 0;
+        _quotaBytes = (quota['quota_bytes'] as num?)?.toInt() ??
+            (100 * 1024 * 1024);
+        _isLoadingQuota = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _isLoadingQuota = false);
+    }
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
   Future<void> _loadAiSettings() async {
     final key = await _aiService.getApiKey();
     final groqKey = await _aiService.getGroqApiKey();
-    final model = await _aiService.getModel();
     final history = await _aiService.getSaveHistory();
-    
-    if (mounted) {
-      setState(() {
-        _apiKey = key ?? '';
-        _apiKeyController.text = _apiKey;
-        _groqApiKey = groqKey ?? '';
-        _groqApiKeyController.text = _groqApiKey;
-        _selectedModel = model;
-        _saveHistory = history;
-        _isLoadingAiSettings = false;
-      });
-    }
+
+    if (!mounted) return;
+    setState(() {
+      _apiKey = key ?? '';
+      _apiKeyController.text = _apiKey;
+      _groqApiKey = groqKey ?? '';
+      _groqApiKeyController.text = _groqApiKey;
+      _saveHistory = history;
+      _isLoadingAiSettings = false;
+    });
   }
 
   Future<void> _saveApiKey(String key) async {
     await _aiService.saveApiKey(key);
     setState(() => _apiKey = key);
-    if (mounted) AppSnackBar.success(context, 'Đã lưu API Key');
+    if (mounted) AppSnackBar.success(context, 'Đã lưu Gemini API Key');
   }
 
   Future<void> _deleteApiKey() async {
@@ -86,7 +126,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _apiKey = '';
       _apiKeyController.clear();
     });
-    if (mounted) AppSnackBar.success(context, 'Đã xóa API Key');
+    if (mounted) AppSnackBar.success(context, 'Đã xóa Gemini API Key');
   }
 
   Future<void> _saveGroqApiKey(String key) async {
@@ -104,40 +144,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (mounted) AppSnackBar.success(context, 'Đã xóa Groq API Key');
   }
 
-  void _confirmDeleteGroqApiKey() {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Xóa Groq API Key API Key?'),
-        content: const Text('Bạn có chắc chắn muốn xóa Groq API Key không?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Hủy'),
-          ),
-          FilledButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _deleteGroqApiKey();
-            },
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
-            ),
-            child: const Text('Xóa'),
-          ),
-        ],
-      ),
-    );
-  }
-
   Future<void> _performManualSync() async {
     if (_isSyncing) return;
-
     setState(() => _isSyncing = true);
 
     try {
       final hasInternet = await _syncService.hasInternetConnection();
-      
       if (!hasInternet && mounted) {
         AppSnackBar.error(context, 'Không có kết nối internet');
         setState(() => _isSyncing = false);
@@ -145,779 +157,401 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
 
       final result = await _syncService.syncAll();
-      
-      if (mounted) {
-        setState(() {
-          _lastSyncTime = DateTime.now();
-          _isSyncing = false;
-        });
-        
-        if (result.success) {
-          AppSnackBar.success(
-            context,
-            result.message.isNotEmpty 
-                ? result.message 
-                : 'Đã đồng bộ: ${result.changesCount} thay đổi',
-          );
-        } else {
-          AppSnackBar.error(context, result.message.isNotEmpty 
-              ? result.message 
-              : 'Đồng bộ thất bại');
-        }
+      if (!mounted) return;
+      setState(() {
+        _lastSyncTime = DateTime.now();
+        _isSyncing = false;
+      });
+      if (result.success) {
+        AppSnackBar.success(
+          context,
+          result.message.isNotEmpty
+              ? result.message
+              : 'Đã đồng bộ: ${result.changesCount} thay đổi',
+        );
+        await _fetchCloudQuota();
+      } else {
+        AppSnackBar.error(
+          context,
+          result.message.isNotEmpty ? result.message : 'Đồng bộ thất bại',
+        );
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _isSyncing = false);
-        AppSnackBar.error(context, 'Lỗi đồng bộ: $e');
-      }
+      if (!mounted) return;
+      setState(() => _isSyncing = false);
+      AppSnackBar.error(context, 'Lỗi đồng bộ: $e');
     }
   }
 
   String _formatLastSync() {
     if (_lastSyncTime == null) return 'Chưa đồng bộ';
-    
-    final now = DateTime.now();
-    final difference = now.difference(_lastSyncTime!);
-    
-    if (difference.inMinutes < 1) {
-      return 'Vừa xong';
-    } else if (difference.inMinutes < 60) {
-      return '${difference.inMinutes} phút trước';
-    } else if (difference.inHours < 24) {
-      return '${difference.inHours} giờ trước';
-    } else {
-      return DateFormat('dd/MM/yyyy HH:mm').format(_lastSyncTime!);
-    }
+    final diff = DateTime.now().difference(_lastSyncTime!);
+    if (diff.inMinutes < 1) return 'Vừa xong';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} phút trước';
+    if (diff.inHours < 24) return '${diff.inHours} giờ trước';
+    return DateFormat('dd/MM/yyyy HH:mm').format(_lastSyncTime!);
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    
+    final cs = theme.colorScheme;
+
     return Scaffold(
+      backgroundColor: theme.scaffoldBackgroundColor,
       appBar: AppBar(
         title: const Text('Cài đặt'),
+        centerTitle: false,
+        elevation: 0,
+        scrolledUnderElevation: 0,
       ),
       body: ListView(
-        padding: const EdgeInsets.symmetric(vertical: 8),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
         children: [
-          // Account Section
-          _buildSectionHeader('Tài Khoản', Icons.account_circle_outlined),
-          _buildAccountCard(theme),
+          _buildAccountSurface(theme, cs),
+          const SizedBox(height: 20),
 
-          const SizedBox(height: 16),
+          _buildSectionLabel(theme, cs, 'Giao diện'),
+          _buildAppearanceSurface(theme, cs),
+          const SizedBox(height: 20),
 
-          // Theme Section
-          _buildSectionHeader('Giao Diện', Icons.palette_outlined),
-          Card(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Column(
-              children: [
-                RadioListTile<ThemeMode>(
-                  title: const Text('Sáng'),
-                  subtitle: const Text('Giao diện sáng'),
-                  value: ThemeMode.light,
-                  groupValue: widget.themeProvider.themeMode,
-                  onChanged: (mode) {
-                    if (mode != null) widget.themeProvider.setThemeMode(mode);
-                  },
-                  secondary: Icon(Icons.light_mode, color: theme.colorScheme.primary),
-                ),
-                const Divider(height: 1, indent: 16, endIndent: 16),
-                RadioListTile<ThemeMode>(
-                  title: const Text('Tối'),
-                  subtitle: const Text('Giao diện tối'),
-                  value: ThemeMode.dark,
-                  groupValue: widget.themeProvider.themeMode,
-                  onChanged: (mode) {
-                    if (mode != null) widget.themeProvider.setThemeMode(mode);
-                  },
-                  secondary: Icon(Icons.dark_mode, color: theme.colorScheme.primary),
-                ),
-                const Divider(height: 1, indent: 16, endIndent: 16),
-                RadioListTile<ThemeMode>(
-                  title: const Text('Theo hệ thống'),
-                  subtitle: const Text('Tự động theo cài đặt thiết bị'),
-                  value: ThemeMode.system,
-                  groupValue: widget.themeProvider.themeMode,
-                  onChanged: (mode) {
-                    if (mode != null) widget.themeProvider.setThemeMode(mode);
-                  },
-                  secondary: Icon(Icons.brightness_auto, color: theme.colorScheme.primary),
-                ),
-              ],
-            ),
-          ),
+          _buildSectionLabel(theme, cs, 'Kết nối'),
+          _buildConnectionSurface(theme, cs),
+          const SizedBox(height: 20),
 
+          _buildSectionLabel(theme, cs, 'Bảo mật & AI'),
+          _buildSecurityAndAiSurface(theme, cs),
+          const SizedBox(height: 24),
 
-          // Expandable Color Picker Section
-          Padding(
-            padding: const EdgeInsets.fromLTRB(32, 16, 16, 8),
-            child: Row(
-              children: [
-                Icon(Icons.color_lens, size: 20, color: theme.colorScheme.primary),
-                const SizedBox(width: 8),
-                Text(
-                  'Màu Sắc',
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    color: theme.colorScheme.primary,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.5,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          
-          // Expandable color picker card
-          Card(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            elevation: 0,
-            color: theme.colorScheme.surfaceContainerHigh,
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: () {
-                setState(() {
-                  _isColorPickerExpanded = !_isColorPickerExpanded;
-                });
-              },
-              child: Column(
-                children: [
-                  // Collapsed header (always visible)
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      children: [
-                        // Current color preview
-                        Container(
-                          width: 40,
-                          height: 40,
-                          decoration: BoxDecoration(
-                            color: widget.themeProvider.seedColor,
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: theme.colorScheme.outline.withOpacity(0.5),
-                              width: 1,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: widget.themeProvider.seedColor.withOpacity(0.3),
-                                blurRadius: 8,
-                                offset: const Offset(0, 2),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 16),
-                        // Current color name
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                widget.themeProvider.getCurrentColorName(),
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              Text(
-                                'Material You',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        // Expand/collapse icon
-                        Icon(
-                          _isColorPickerExpanded 
-                              ? Icons.expand_less_rounded 
-                              : Icons.expand_more_rounded,
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ],
-                    ),
-                  ),
-                  
-                  // Expanded content with proper clipping
-                  ClipRect(
-                    child: AnimatedSize(
-                      duration: const Duration(milliseconds: 300),
-                      curve: Curves.easeInOut,
-                      child: _isColorPickerExpanded
-                          ? _buildColorPicker(theme)
-                          : const SizedBox.shrink(),
-                    ),
-                  ),
-                ],
+          Center(
+            child: Text(
+              'Inkveil • v1.1.0',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant.withValues(alpha: 0.65),
               ),
             ),
           ),
-
-          const SizedBox(height: 24),
-
-          // Sync Section
-          _buildSectionHeader('Đồng Bộ', Icons.sync),
-          Card(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Column(
-              children: [
-                ListTile(
-                  leading: Icon(Icons.cloud_sync, color: theme.colorScheme.primary),
-                  title: const Text('Đồng bộ hóa'),
-                  subtitle: Text(
-                    'Lần cuối: ${_formatLastSync()}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                  child: FilledButton.icon(
-                    onPressed: _isSyncing ? null : _performManualSync,
-                    icon: _isSyncing
-                        ? SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: theme.colorScheme.onPrimary,
-                            ),
-                          )
-                        : const Icon(Icons.sync),
-                    label: Text(_isSyncing ? 'Đang đồng bộ...' : 'Đồng bộ ngay'),
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size.fromHeight(48),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 24),
-
-          // VPN / Tunnel Section
-          _buildSectionHeader('Mạng Riêng Ảo (VPN)', Icons.vpn_lock_rounded),
-          Card(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: ListTile(
-              leading: Icon(Icons.shield_outlined, color: theme.colorScheme.primary),
-              title: const Text('Tailscale VPN'),
-              subtitle: const Text('Tự nhập cấu hình server, proxy & trạng thái tunnel'),
-              trailing: const Icon(Icons.arrow_forward_ios, size: 16),
-              onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => const VpnSettingsScreen(),
-                  ),
-                );
-              },
-            ),
-          ),
-
-          const SizedBox(height: 24),
-
-          // Security Section
-          _buildSectionHeader('Bảo Mật', Icons.security),
-          Card(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Column(
-              children: [
-                ListTile(
-                  leading: Icon(Icons.shield, color: theme.colorScheme.primary),
-                  title: const Text('Vault Bảo Mật'),
-                  subtitle: const Text('Lưu trữ mật khẩu an toàn (chỉ local)'),
-                  trailing: const Icon(Icons.arrow_forward_ios, size: 16),
-                  onTap: () {
-                    // Navigate to Archive screen (Vault tab)
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const ArchiveScreen(),
-                      ),
-                    );
-                  },
-                ),
-                const Divider(height: 1, indent: 16, endIndent: 16),
-                ListTile(
-                  leading: Icon(Icons.fingerprint, color: theme.colorScheme.primary),
-                  title: const Text('Sinh trắc học'),
-                  subtitle: const Text('Bảo vệ Vault bằng vân tay/khuôn mặt'),
-                  trailing: Icon(
-                    Icons.info_outline,
-                    size: 20,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                  onTap: () {
-                    showDialog(
-                      context: context,
-                      builder: (context) => AlertDialog(
-                        title: const Text('Sinh trắc học'),
-                        content: const Text(
-                          'Sinh trắc học được sử dụng để bảo vệ Vault Bảo Mật. '
-                          'Bạn có thể cài đặt sinh trắc học trong phần Cài đặt thiết bị.',
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(context),
-                            child: const Text('Đóng'),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 24),
-
-          // AI Section
-          _buildSectionHeader('Trí Tuệ Nhân Tạo (AI)', Icons.auto_awesome),
-          Card(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Column(
-              children: [
-                _isLoadingAiSettings
-                    ? const Padding(
-                        padding: EdgeInsets.all(16.0),
-                        child: Center(child: CircularProgressIndicator()),
-                      )
-                    : Column(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                            child: TextField(
-                              controller: _apiKeyController,
-                              obscureText: true,
-                              obscuringCharacter: '•',
-                              decoration: InputDecoration(
-                                labelText: 'Gemini API Key',
-                                hintText: 'Nhập API Key...',
-                                filled: true,
-                                fillColor: theme.colorScheme.surfaceContainerHighest.withOpacity(0.3),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide.none,
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide.none,
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide(
-                                    color: theme.colorScheme.primary,
-                                    width: 1.5,
-                                  ),
-                                ),
-                                prefixIcon: Icon(Icons.vpn_key_outlined, color: theme.colorScheme.primary),
-                                suffixIcon: _apiKeyController.text != _apiKey
-                                    ? IconButton(
-                                        icon: const Icon(Icons.save, color: Colors.blue),
-                                        onPressed: () => _saveApiKey(_apiKeyController.text),
-                                        tooltip: 'Lưu API Key',
-                                      )
-                                    : (_apiKey.isNotEmpty
-                                        ? IconButton(
-                                            icon: const Icon(Icons.delete_outline, color: Colors.red),
-                                            onPressed: _confirmDeleteApiKey,
-                                            tooltip: 'Xóa API Key',
-                                          )
-                                        : null),
-                                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                              ),
-                              onChanged: (value) {
-                                // Rebuild to update suffix icon state
-                                setState(() {});
-                              },
-                              onSubmitted: (value) {
-                                _saveApiKey(value);
-                              },
-                            ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                            child: TextField(
-                              controller: _groqApiKeyController,
-                              obscureText: true,
-                              obscuringCharacter: '•',
-                              decoration: InputDecoration(
-                                labelText: 'Groq API Key',
-                                hintText: 'Nhập Groq API Key...',
-                                filled: true,
-                                fillColor: theme.colorScheme.surfaceContainerHighest.withOpacity(0.3),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide.none,
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide.none,
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide(
-                                    color: theme.colorScheme.primary,
-                                    width: 1.5,
-                                  ),
-                                ),
-                                prefixIcon: Icon(Icons.bolt, color: theme.colorScheme.tertiary), // Different icon or color
-                                suffixIcon: _groqApiKeyController.text != _groqApiKey
-                                    ? IconButton(
-                                        icon: const Icon(Icons.save, color: Colors.blue),
-                                        onPressed: () => _saveGroqApiKey(_groqApiKeyController.text),
-                                        tooltip: 'Lưu Groq API Key',
-                                      )
-                                    : (_groqApiKey.isNotEmpty
-                                        ? IconButton(
-                                            icon: const Icon(Icons.delete_outline, color: Colors.red),
-                                            onPressed: _confirmDeleteGroqApiKey,
-                                            tooltip: 'Xóa Groq API Key',
-                                          )
-                                        : null),
-                                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                              ),
-                              onChanged: (value) {
-                                // Rebuild to update suffix icon state
-                                setState(() {});
-                              },
-                              onSubmitted: (value) {
-                                _saveGroqApiKey(value);
-                              },
-                            ),
-                          ),
-                          const Divider(height: 1, indent: 16, endIndent: 16),
-                          SwitchListTile(
-                            secondary: Icon(Icons.history, color: theme.colorScheme.primary),
-                            title: const Text('Lưu lịch sử chat'),
-                            subtitle: const Text('Lưu lại nội dung trò chuyện vào máy'),
-                            value: _saveHistory,
-                            onChanged: (bool value) async {
-                              await _aiService.setSaveHistory(value);
-                              setState(() => _saveHistory = value);
-                            },
-                          ),
-                          const Divider(height: 1, indent: 16, endIndent: 16),
-                          ListTile(
-                            leading: Icon(Icons.delete_sweep, color: theme.colorScheme.error),
-                            title: Text(
-                              'Xóa lịch sử chat',
-                              style: TextStyle(color: theme.colorScheme.error),
-                            ),
-                            subtitle: const Text('Xóa toàn bộ nội dung đã lưu'),
-                            onTap: _confirmClearHistory,
-                          ),
-                        ],
-                      ),
-              ],
-            ),
-          ),
-          
-          const SizedBox(height: 24),
-
-          // App Info
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                Icon(
-                  Icons.note_alt_outlined,
-                  size: 48,
-                  color: theme.colorScheme.onSurfaceVariant.withOpacity(0.5),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Ghi Chú',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Phiên bản 1.1.0',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant.withOpacity(0.7),
-                  ),
-                ),
-              ],
-            ),
-          ),
         ],
       ),
     );
   }
 
-  Widget _buildSectionHeader(String title, IconData icon) {
-    final theme = Theme.of(context);
+  Widget _buildSectionLabel(ThemeData theme, ColorScheme cs, String label) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(32, 16, 16, 8),
-      child: Row(
-        children: [
-          Icon(icon, size: 20, color: theme.colorScheme.primary),
-          const SizedBox(width: 8),
-          Text(
-            title,
-            style: theme.textTheme.titleSmall?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.bold,
-              letterSpacing: 0.5,
-            ),
-          ),
-        ],
+      padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
+      child: Text(
+        label,
+        style: theme.textTheme.labelLarge?.copyWith(
+          color: cs.onSurfaceVariant,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }
 
-  /// Build the expanded color picker content
-  Widget _buildColorPicker(ThemeData theme) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Divider(height: 1),
-          const SizedBox(height: 24),
-          
-          Text(
-            'Chọn màu và phong cách',
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w600,
+  BoxDecoration _surfaceDecoration(ColorScheme cs) {
+    return BoxDecoration(
+      color: cs.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
+    );
+  }
+
+  Widget _buildAccountSurface(ThemeData theme, ColorScheme cs) {
+    if (_currentUser == null) {
+      return Container(
+        padding: const EdgeInsets.all(18),
+        decoration: BoxDecoration(
+          color: cs.primaryContainer.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
+        ),
+        child: Row(
+          children: [
+            CircleAvatar(
+              radius: 22,
+              backgroundColor: cs.primary.withValues(alpha: 0.14),
+              child: Icon(Icons.person_outline_rounded, color: cs.primary),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'Mỗi màu có 4 biến thể phong cách',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(height: 16),
-          
-          // Color families grid
-          ...ThemeProvider.colorFamilies.map((family) {
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 16),
+            const SizedBox(width: 14),
+            Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Family name
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Text(
-                      family.name,
-                      style: theme.textTheme.labelLarge?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  // 4 variations in a row
-                  Row(
-                    children: ColorSchemeType.values.map((type) {
-                      final color = family.getVariation(type);
-                      final isSelected = widget.themeProvider.seedColor == color &&
-                          widget.themeProvider.schemeType == type;
-                      
-                      return Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                              onTap: () {
-                                widget.themeProvider.setColorScheme(color, type);
-                              },
-                              borderRadius: BorderRadius.circular(12),
-                              child: Container(
-                                height: 56,
-                                decoration: BoxDecoration(
-                                  color: color,
-                                  borderRadius: BorderRadius.circular(12),
-                                  border: isSelected
-                                      ? Border.all(
-                                          color: theme.colorScheme.outline,
-                                          width: 2,
-                                        )
-                                      : null,
-                                  boxShadow: isSelected
-                                      ? [
-                                          BoxShadow(
-                                            color: color.withOpacity(0.4),
-                                            blurRadius: 8,
-                                            spreadRadius: 1,
-                                            offset: const Offset(0, 2),
-                                          ),
-                                        ]
-                                      : [
-                                          BoxShadow(
-                                            color: Colors.black.withOpacity(0.1),
-                                            blurRadius: 2,
-                                            offset: const Offset(0, 1),
-                                          ),
-                                        ],
-                                ),
-                                child: isSelected
-                                    ? Center(
-                                        child: Icon(
-                                          Icons.check_rounded,
-                                          color: _getContrastColor(color),
-                                          size: 20,
-                                        ),
-                                      )
-                                    : null,
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    }).toList(),
-                  ),
-                  // Variation labels
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Cơ bản',
-                            textAlign: TextAlign.center,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontSize: 10,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Rực rỡ',
-                            textAlign: TextAlign.center,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontSize: 10,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Nhẹ nhàng',
-                            textAlign: TextAlign.center,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontSize: 10,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Pastel',
-                            textAlign: TextAlign.center,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontSize: 10,
-                            ),
-                          ),
-                        ),
-                      ],
+                  Text('Chưa đăng nhập', style: theme.textTheme.titleMedium),
+                  Text(
+                    'Đăng nhập để đồng bộ ghi chú',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
                     ),
                   ),
                 ],
               ),
-            );
-          }).toList(),
-        ],
-      ),
-    );
-  }
-
-  /// Helper method to get contrasting color (white or black) for better visibility
-  Color _getContrastColor(Color background) {
-    // Calculate relative luminance
-    final luminance = (0.299 * background.red + 
-                       0.587 * background.green + 
-                       0.114 * background.blue) / 255;
-    
-    // Return white for dark colors, black for light colors
-    return luminance > 0.5 ? Colors.black : Colors.white;
-  }
-
-  Widget _buildAccountCard(ThemeData theme) {
-    if (_currentUser == null) {
-      return Card(
-        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  CircleAvatar(
-                    radius: 22,
-                    backgroundColor: theme.colorScheme.primaryContainer,
-                    child: Icon(Icons.person_outline, color: theme.colorScheme.onPrimaryContainer),
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Chưa đăng nhập',
-                          style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Đăng nhập hoặc tạo tài khoản để đồng bộ ghi chú',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
+            ),
+            const SizedBox(width: 8),
+            FilledButton(
+              onPressed: _openLogin,
+              style: FilledButton.styleFrom(
+                shape: const StadiumBorder(),
+                padding: const EdgeInsets.symmetric(horizontal: 16),
               ),
-              const SizedBox(height: 14),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: _showLoginDialog,
-                  icon: const Icon(Icons.login, size: 18),
-                  label: const Text('Đăng nhập / Đăng ký'),
-                ),
-              ),
-            ],
-          ),
+              child: const Text('Đăng nhập'),
+            ),
+          ],
         ),
       );
     }
 
-    return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      decoration: _surfaceDecoration(cs),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              CircleAvatar(
+                radius: 21,
+                backgroundColor: cs.primary,
+                child: Text(
+                  _currentUser!.username[0].toUpperCase(),
+                  style: TextStyle(
+                    color: cs.onPrimary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _currentUser!.username,
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    Text(
+                      _currentUser!.email ?? 'ID: ${_currentUser!.id}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Đăng xuất',
+                onPressed: _handleLogout,
+                icon: Icon(Icons.logout_rounded, color: cs.error),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _buildCloudQuotaBar(cs),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAppearanceSurface(ThemeData theme, ColorScheme cs) {
+    final modes = const [
+      (mode: ThemeMode.light, label: 'Sáng'),
+      (mode: ThemeMode.dark, label: 'Tối'),
+      (mode: ThemeMode.system, label: 'Hệ thống'),
+    ];
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: _surfaceDecoration(cs),
+      child: Column(
+        children: [
+          // Compact M3E morphing 3-pill theme switcher
+          Row(
+            children: modes.map((item) {
+              final selected = widget.themeProvider.themeMode == item.mode;
+              return Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 3),
+                  child: GestureDetector(
+                    onTap: () => widget.themeProvider.setThemeMode(item.mode),
+                    child: AnimatedContainer(
+                      duration: M3ETokens.springDuration,
+                      curve: M3ETokens.springCurve,
+                      padding: const EdgeInsets.symmetric(vertical: 11),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? cs.primary
+                            : cs.surfaceContainerHighest.withValues(alpha: 0.55),
+                        borderRadius: BorderRadius.circular(
+                          selected
+                              ? M3ETokens.chipSelectedRadius
+                              : M3ETokens.chipPillRadius,
+                        ),
+                      ),
+                      child: Text(
+                        item.label,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight:
+                              selected ? FontWeight.w600 : FontWeight.w500,
+                          color: selected ? cs.onPrimary : cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 10),
+          // Expandable Material You color row
+          InkWell(
+            onTap: () =>
+                setState(() => _isColorPickerExpanded = !_isColorPickerExpanded),
+            borderRadius: BorderRadius.circular(14),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+              child: Row(
+                children: [
+                  Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      color: widget.themeProvider.seedColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      widget.themeProvider.getCurrentColorName(),
+                      style: theme.textTheme.bodyLarge?.copyWith(
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  Icon(
+                    _isColorPickerExpanded
+                        ? Icons.keyboard_arrow_up_rounded
+                        : Icons.keyboard_arrow_down_rounded,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          AnimatedSize(
+            duration: M3ETokens.springDuration,
+            curve: M3ETokens.springCurve,
+            child: _isColorPickerExpanded
+                ? _buildColorPicker(theme, cs)
+                : const SizedBox.shrink(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildColorPicker(ThemeData theme, ColorScheme cs) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(6, 10, 6, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: ThemeProvider.colorFamilies.map((family) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  family.name,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: ColorSchemeType.values.map((type) {
+                    final color = family.getVariation(type);
+                    final isSelected =
+                        widget.themeProvider.seedColor == color &&
+                            widget.themeProvider.schemeType == type;
+                    return Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: InkWell(
+                          onTap: () =>
+                              widget.themeProvider.setColorScheme(color, type),
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: color,
+                              borderRadius: BorderRadius.circular(12),
+                              border: isSelected
+                                  ? Border.all(color: cs.onSurface, width: 2)
+                                  : null,
+                            ),
+                            child: isSelected
+                                ? Icon(
+                                    Icons.check_rounded,
+                                    color: _contrastColor(color),
+                                    size: 18,
+                                  )
+                                : null,
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
+  Widget _buildConnectionSurface(ThemeData theme, ColorScheme cs) {
+    return Container(
+      decoration: _surfaceDecoration(cs),
+      clipBehavior: Clip.antiAlias,
       child: Column(
         children: [
           ListTile(
-            leading: CircleAvatar(
-              backgroundColor: theme.colorScheme.primary,
-              child: Text(
-                _currentUser!.username[0].toUpperCase(),
-                style: TextStyle(color: theme.colorScheme.onPrimary),
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+            leading: _isSyncing
+                ? const M3ELoadingIndicator(size: 22)
+                : Icon(Icons.sync_rounded, color: cs.primary),
+            title: const Text('Đồng bộ'),
+            subtitle: Text(_isSyncing ? 'Đang đồng bộ...' : _formatLastSync()),
+            trailing: FilledButton.tonal(
+              onPressed: _isSyncing ? null : _performManualSync,
+              style: FilledButton.styleFrom(
+                shape: const StadiumBorder(),
+                padding: const EdgeInsets.symmetric(horizontal: 14),
               ),
+              child: const Text('Chạy'),
             ),
-            title: Text(_currentUser!.username),
-            subtitle: Text(_currentUser!.email ?? 'ID: ${_currentUser!.id}'),
-            trailing: IconButton(
-              icon: const Icon(Icons.logout, color: Colors.red),
-              onPressed: _handleLogout,
+          ),
+          Divider(
+            height: 1,
+            indent: 54,
+            endIndent: 18,
+            color: cs.outlineVariant.withValues(alpha: 0.4),
+          ),
+          ListTile(
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+            leading: Icon(Icons.vpn_lock_rounded, color: cs.primary),
+            title: const Text('VPN & Proxy'),
+            subtitle: const Text('Tailscale, SOCKS5, HTTP'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const VpnSettingsScreen()),
             ),
           ),
         ],
@@ -925,80 +559,305 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  void _showLoginDialog() async {
-    final result = await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (context) => LoginScreen(themeProvider: widget.themeProvider),
+  Widget _buildCloudQuotaBar(ColorScheme cs) {
+    final used = _usedBytes ?? 0;
+    final total = _quotaBytes > 0 ? _quotaBytes : (100 * 1024 * 1024);
+    final ratio = (used / total).clamp(0.0, 1.0);
+    final barColor = ratio >= 0.9
+        ? cs.error
+        : (ratio >= 0.75 ? M3ETokens.vaultOpenAmber : cs.primary);
+
+    final label = _usedBytes == null
+        ? (_isLoadingQuota ? '...' : '—')
+        : '${_formatBytes(used)} / ${_formatBytes(total)}';
+
+    return Row(
+      children: [
+        Expanded(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              value: _usedBytes == null
+                  ? (_isLoadingQuota ? null : 0)
+                  : (ratio > 0 && ratio < 0.02 ? 0.02 : ratio),
+              minHeight: 5,
+              backgroundColor:
+                  cs.surfaceContainerHighest.withValues(alpha: 0.65),
+              valueColor: AlwaysStoppedAnimation<Color>(barColor),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Text(
+          label,
+          style: M3ETokens.monoStyle(
+            fontSize: 10.5,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSecurityAndAiSurface(ThemeData theme, ColorScheme cs) {
+    return Container(
+      decoration: _surfaceDecoration(cs),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          ListTile(
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+            leading: const Icon(
+              Icons.shield_outlined,
+              color: M3ETokens.vaultSafeEmerald,
+            ),
+            title: const Text('Vault bảo mật'),
+            subtitle: const Text('Chỉ lưu cục bộ'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const ArchiveScreen()),
+            ),
+          ),
+          Divider(
+            height: 1,
+            indent: 54,
+            endIndent: 18,
+            color: cs.outlineVariant.withValues(alpha: 0.4),
+          ),
+          ListTile(
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+            leading: const Icon(
+              Icons.auto_awesome_outlined,
+              color: M3ETokens.aiIndigo,
+            ),
+            title: const Text('Trí tuệ nhân tạo'),
+            subtitle: const Text('Khóa API & lịch sử chat'),
+            trailing: Icon(
+              _isAiExpanded
+                  ? Icons.keyboard_arrow_up_rounded
+                  : Icons.keyboard_arrow_down_rounded,
+            ),
+            onTap: () => setState(() => _isAiExpanded = !_isAiExpanded),
+          ),
+          AnimatedSize(
+            duration: M3ETokens.springDuration,
+            curve: M3ETokens.springCurve,
+            child: _isAiExpanded
+                ? _buildAiControls(theme, cs)
+                : const SizedBox.shrink(),
+          ),
+        ],
       ),
     );
-    
-    // Refresh user state after login
-    if (mounted) {
-      _currentUser = await _authService.getCurrentUser();
-      setState(() {});
+  }
+
+  InputDecoration _m3eInput(
+    ColorScheme cs, {
+    required String label,
+    Widget? suffix,
+  }) {
+    return InputDecoration(
+      labelText: label,
+      filled: true,
+      fillColor: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide.none,
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide.none,
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide(color: cs.primary, width: 1.5),
+      ),
+      suffixIcon: suffix,
+    );
+  }
+
+  Widget _buildAiControls(ThemeData theme, ColorScheme cs) {
+    if (_isLoadingAiSettings) {
+      return const Padding(
+        padding: EdgeInsets.all(16),
+        child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+      );
     }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 4, 18, 16),
+      child: Column(
+        children: [
+          TextField(
+            controller: _apiKeyController,
+            obscureText: true,
+            obscuringCharacter: '•',
+            style: M3ETokens.monoStyle(fontSize: 13.5, color: cs.onSurface),
+            decoration: _m3eInput(
+              cs,
+              label: 'Gemini API Key',
+              suffix: _apiKeyController.text != _apiKey
+                  ? IconButton(
+                      icon: Icon(Icons.check_rounded, color: cs.primary),
+                      onPressed: () => _saveApiKey(_apiKeyController.text),
+                    )
+                  : (_apiKey.isNotEmpty
+                      ? IconButton(
+                          icon: Icon(Icons.delete_outline, color: cs.error),
+                          onPressed: _confirmDeleteApiKey,
+                        )
+                      : null),
+            ),
+            onChanged: (_) => setState(() {}),
+            onSubmitted: _saveApiKey,
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _groqApiKeyController,
+            obscureText: true,
+            obscuringCharacter: '•',
+            style: M3ETokens.monoStyle(fontSize: 13.5, color: cs.onSurface),
+            decoration: _m3eInput(
+              cs,
+              label: 'Groq API Key',
+              suffix: _groqApiKeyController.text != _groqApiKey
+                  ? IconButton(
+                      icon: Icon(Icons.check_rounded, color: cs.primary),
+                      onPressed: () =>
+                          _saveGroqApiKey(_groqApiKeyController.text),
+                    )
+                  : (_groqApiKey.isNotEmpty
+                      ? IconButton(
+                          icon: Icon(Icons.delete_outline, color: cs.error),
+                          onPressed: _confirmDeleteGroqApiKey,
+                        )
+                      : null),
+            ),
+            onChanged: (_) => setState(() {}),
+            onSubmitted: _saveGroqApiKey,
+          ),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Lưu lịch sử chat'),
+            value: _saveHistory,
+            onChanged: (value) async {
+              await _aiService.setSaveHistory(value);
+              setState(() => _saveHistory = value);
+            },
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: _confirmClearHistory,
+              style: TextButton.styleFrom(foregroundColor: cs.error),
+              child: const Text('Xóa lịch sử chat'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Color _contrastColor(Color background) {
+    final luminance = (0.299 * (background.r * 255) +
+            0.587 * (background.g * 255) +
+            0.114 * (background.b * 255)) /
+        255;
+    return luminance > 0.5 ? Colors.black : Colors.white;
+  }
+
+  Future<void> _openLogin() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => LoginScreen(themeProvider: widget.themeProvider),
+      ),
+    );
+    if (!mounted) return;
+    _currentUser = await _authService.getCurrentUser();
+    setState(() {});
+    await _fetchCloudQuota();
   }
 
   Future<void> _handleLogout() async {
     final result = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogCtx) => AlertDialog(
         title: const Text('Đăng xuất'),
         content: const Text(
-          'Bạn có muốn xóa toàn bộ dữ liệu local của tài khoản này không?\n\n'
-          '⚠️ Nếu chọn "Xóa dữ liệu", tất cả ghi chú, chat và cài đặt sẽ bị xóa ngay lập tức!',
+          'Bạn có muốn xóa toàn bộ dữ liệu local của tài khoản này không?',
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, null),
+            onPressed: () => Navigator.pop(dialogCtx, null),
             child: const Text('Hủy'),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(dialogCtx, false),
             child: const Text('Chỉ đăng xuất'),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: TextButton.styleFrom(
-              foregroundColor: Colors.red,
-            ),
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
             child: const Text('Xóa dữ liệu'),
           ),
         ],
       ),
     );
-
-    if (result == null) return; // User cancelled
-
+    if (result == null) return;
     await _authService.logout(deleteData: result);
+    if (!mounted) return;
     setState(() {
       _currentUser = null;
+      _usedBytes = null;
     });
-    
-    if (mounted) {
-      AppSnackBar.success(
-        context, 
-        result ? 'Đã đăng xuất và xóa dữ liệu' : 'Đã đăng xuất',
-      );
-    }
+    AppSnackBar.success(
+      context,
+      result ? 'Đã đăng xuất và xóa dữ liệu' : 'Đã đăng xuất',
+    );
   }
 
   void _confirmDeleteApiKey() {
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Xóa API Key?'),
-        content: const Text('Bạn có chắc chắn muốn xóa API Key khỏi cơ sở dữ liệu không?'),
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Xóa Gemini API Key?'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogCtx),
             child: const Text('Hủy'),
           ),
           TextButton(
             onPressed: () {
               _deleteApiKey();
-              Navigator.pop(context);
+              Navigator.pop(dialogCtx);
+            },
+            child: const Text('Xóa', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _confirmDeleteGroqApiKey() {
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Xóa Groq API Key?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx),
+            child: const Text('Hủy'),
+          ),
+          TextButton(
+            onPressed: () {
+              _deleteGroqApiKey();
+              Navigator.pop(dialogCtx);
             },
             child: const Text('Xóa', style: TextStyle(color: Colors.red)),
           ),
@@ -1010,19 +869,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _confirmClearHistory() {
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (dialogCtx) => AlertDialog(
         title: const Text('Xóa lịch sử chat?'),
         content: const Text('Toàn bộ lịch sử chat sẽ bị xóa vĩnh viễn.'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(dialogCtx),
             child: const Text('Hủy'),
           ),
           TextButton(
             onPressed: () async {
               await _aiService.clearHistory();
-              Navigator.pop(context);
-              if (mounted) AppSnackBar.success(context, 'Đã xóa lịch sử chat');
+              if (!dialogCtx.mounted) return;
+              Navigator.pop(dialogCtx);
+              if (!mounted) return;
+              AppSnackBar.success(context, 'Đã xóa lịch sử chat');
             },
             child: const Text('Xóa', style: TextStyle(color: Colors.red)),
           ),
@@ -1031,4 +892,3 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 }
-

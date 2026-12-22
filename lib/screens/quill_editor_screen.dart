@@ -963,21 +963,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                         ),
                       ),
                     if (_liveMathResult != null) _buildMathBanner(colorScheme),
-                    _buildActionRibbon(colorScheme),
-                    QuillSimpleToolbar(
-                      controller: _quillController,
-                      config: const QuillSimpleToolbarConfig(
-                        multiRowsDisplay: false,
-                        showAlignmentButtons: false,
-                        showBackgroundColorButton: true,
-                        showColorButton: true,
-                        showFontFamily: false,
-                        showFontSize: false,
-                        showSubscript: false,
-                        showSuperscript: false,
-                      ),
-                    ),
-                    const Divider(height: 1),
+                    if (_isCompanionOpen) _buildActionRibbon(colorScheme),
                     Expanded(
                       key: _editorAreaKey,
                       child: Listener(
@@ -993,12 +979,12 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                           config: QuillEditorConfig(
                             contextMenuBuilder: _buildUnifiedContextMenu,
                             padding: EdgeInsets.fromLTRB(
-                              16,
-                              12,
-                              16,
-                              (_isCompanionOpen && !isWide) ? 160 : 96,
+                              18,
+                              8,
+                              18,
+                              (_isCompanionOpen && !isWide) ? 204 : 108,
                             ),
-                            placeholder: 'Bắt đầu viết... (bấm / cho lệnh nhanh, [[ để nối link, = để tính toán)',
+                            placeholder: 'Bắt đầu viết... (/ lệnh nhanh, [[ nối note, = tính toán)',
                           ),
                         ),
                       ),
@@ -1006,6 +992,61 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                     if (_backlinks.isNotEmpty) _buildBacklinksFooter(colorScheme),
                   ],
                 ),
+                // M3 Expressive floating formatting pill dock at bottom
+                AnimatedPositioned(
+                  duration: M3ETokens.springDuration,
+                  curve: M3ETokens.springCurve,
+                  left: 14,
+                  right: 14,
+                  bottom: (!isWide && _isCompanionOpen && !_aiBlocked) ? 138 : 14,
+                  child: SafeArea(
+                      top: false,
+                      child: Material(
+                        elevation: 4,
+                        shadowColor: Colors.black.withValues(alpha: 0.14),
+                        color: colorScheme.surfaceContainerHigh,
+                        borderRadius: BorderRadius.circular(999),
+                        clipBehavior: Clip.antiAlias,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          child: QuillSimpleToolbar(
+                            controller: _quillController,
+                            config: QuillSimpleToolbarConfig(
+                              multiRowsDisplay: false,
+                              showAlignmentButtons: false,
+                              showBackgroundColorButton: true,
+                              showColorButton: true,
+                              showFontFamily: false,
+                              showFontSize: false,
+                              showSubscript: false,
+                              showSuperscript: false,
+                              toolbarSectionSpacing: 2,
+                              buttonOptions: QuillSimpleToolbarButtonOptions(
+                                base: QuillToolbarBaseButtonOptions(
+                                  iconSize: 15,
+                                  iconTheme: QuillIconTheme(
+                                    iconButtonSelectedData: IconButtonData(
+                                      color: colorScheme.onPrimaryContainer,
+                                      style: IconButton.styleFrom(
+                                        backgroundColor: colorScheme.primaryContainer,
+                                        shape: const CircleBorder(),
+                                      ),
+                                    ),
+                                    iconButtonUnselectedData: IconButtonData(
+                                      color: colorScheme.onSurfaceVariant,
+                                      style: IconButton.styleFrom(
+                                        shape: const CircleBorder(),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 if (!isWide && _isCompanionOpen && !_aiBlocked)
                   GeminiCompanionOverlay(
                     currentContent: _quillController.document.toPlainText(),
@@ -1130,39 +1171,52 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   }
 
   Widget _buildActionRibbon(ColorScheme colorScheme) {
+    final chipBg = colorScheme.surfaceContainerHighest.withValues(alpha: 0.55);
     return Align(
       alignment: Alignment.centerLeft,
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+        padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
         child: Row(
           children: [
             ActionChip(
               avatar: const Icon(Icons.link, size: 15),
-              label: const Text('[[ Nối note', style: TextStyle(fontSize: 12)),
+              label: const Text('Nối note', style: TextStyle(fontSize: 12)),
+              backgroundColor: chipBg,
+              side: BorderSide.none,
+              shape: const StadiumBorder(),
               visualDensity: VisualDensity.compact,
               onPressed: _showWikiLinkPicker,
             ),
             if (!_aiBlocked) ...[
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               ActionChip(
                 label: const Text('Viết lại', style: TextStyle(fontSize: 12)),
+                backgroundColor: chipBg,
+                side: BorderSide.none,
+                shape: const StadiumBorder(),
                 visualDensity: VisualDensity.compact,
                 onPressed: _isAiProcessing
                     ? null
                     : () => _runInlineAiAction('Viết lại', 'Hãy viết lại đoạn văn sau cho chuyên nghiệp, rõ ràng và mạch lạc hơn:'),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               ActionChip(
                 label: const Text('Tóm tắt', style: TextStyle(fontSize: 12)),
+                backgroundColor: chipBg,
+                side: BorderSide.none,
+                shape: const StadiumBorder(),
                 visualDensity: VisualDensity.compact,
                 onPressed: _isAiProcessing
                     ? null
                     : () => _runInlineAiAction('Tóm tắt', 'Hãy tóm tắt nội dung sau thành các gạch đầu dòng ngắn gọn:'),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               ActionChip(
                 label: const Text('To-do', style: TextStyle(fontSize: 12)),
+                backgroundColor: chipBg,
+                side: BorderSide.none,
+                shape: const StadiumBorder(),
                 visualDensity: VisualDensity.compact,
                 onPressed: _isAiProcessing
                     ? null

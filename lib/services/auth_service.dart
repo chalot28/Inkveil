@@ -84,6 +84,12 @@ class AuthService extends ChangeNotifier {
     try {
       print('🔐 Attempting login for: $username');
 
+      if (!_workerClient.isConfigured) {
+        _workerClient.lastAuthError =
+            'Chưa cấu hình APP_SIGNING_SECRET. Hãy chạy app kèm --dart-define=APP_SIGNING_SECRET=...';
+        return false;
+      }
+
       if (_workerClient.isConfigured) {
         final result = await _workerClient.login(username: username, password: password);
         if (result == null || result['user'] == null) {

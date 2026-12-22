@@ -80,9 +80,10 @@ class _VpnStatusBadgeState extends State<VpnStatusBadge> {
     switch (status.state) {
       case VpnConnectionState.connected:
         final ms = status.latencyMs;
+        final prefix = status.mode.badgePrefix;
         return (
           color: Colors.green.shade600,
-          label: ms != null ? 'VPN • ${ms}ms' : 'VPN Bật',
+          label: ms != null ? '$prefix • ${ms}ms' : '$prefix Bật',
           tooltip: status.message,
         );
       case VpnConnectionState.lanOnly:

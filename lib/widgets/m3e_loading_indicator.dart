@@ -108,15 +108,15 @@ class _M3EShapePainter extends CustomPainter {
     final baseRadius = size.width * 0.42;
     final rotation = progress * math.pi * 2;
 
-    // Smoothly morph lobe count and amplitude across the cycle (4 -> 6 -> 4)
+    // Smoothly morph lobe count and amplitude across the cycle (7 -> 10 -> 7)
     final wave = math.sin(progress * math.pi * 2);
-    final amplitude = 0.14 + 0.08 * wave.abs();
-    final lobes = progress < 0.5 ? 4.0 : 6.0;
+    final amplitude = 0.11 + 0.05 * wave.abs();
+    final lobes = progress < 0.5 ? 7.0 : 10.0;
     final blend = (progress < 0.5 ? progress * 2 : (progress - 0.5) * 2);
-    final smoothAmplitude = amplitude * math.sin(blend * math.pi).clamp(0.25, 1.0);
+    final smoothAmplitude = amplitude * math.sin(blend * math.pi).clamp(0.3, 1.0);
 
     final path = Path();
-    const steps = 72;
+    const steps = 120;
     for (var i = 0; i <= steps; i++) {
       final theta = (i / steps) * math.pi * 2;
       final r = baseRadius * (1 + smoothAmplitude * math.cos(lobes * theta));

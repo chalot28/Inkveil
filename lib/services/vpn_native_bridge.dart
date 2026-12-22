@@ -17,6 +17,21 @@ typedef _StartDart = Pointer<Utf8> Function(
   Pointer<Utf8> socksAddr,
 );
 
+typedef _ProxyStartNative = Pointer<Utf8> Function(
+  Pointer<Utf8> mode,
+  Pointer<Utf8> upstream,
+  Pointer<Utf8> username,
+  Pointer<Utf8> password,
+  Pointer<Utf8> localAddr,
+);
+typedef _ProxyStartDart = Pointer<Utf8> Function(
+  Pointer<Utf8> mode,
+  Pointer<Utf8> upstream,
+  Pointer<Utf8> username,
+  Pointer<Utf8> password,
+  Pointer<Utf8> localAddr,
+);
+
 typedef _NoArgNative = Pointer<Utf8> Function();
 typedef _NoArgDart = Pointer<Utf8> Function();
 
@@ -86,6 +101,10 @@ class VpnNativeBridge {
   _NoArgDart? _stop;
   _NoArgDart? _status;
   _PingDart? _pingTcp;
+  _ProxyStartDart? _proxyStart;
+  _NoArgDart? _proxyStop;
+  _NoArgDart? _proxyStatus;
+  _PingDart? _proxyPingTcp;
   _FreeDart? _free;
   bool _attemptedLoad = false;
 
@@ -107,6 +126,14 @@ class VpnNativeBridge {
         _status = lib.lookupFunction<_NoArgNative, _NoArgDart>('inkveil_vpn_status');
         _pingTcp = lib.lookupFunction<_PingNative, _PingDart>('inkveil_vpn_ping_tcp');
         _free = lib.lookupFunction<_FreeNative, _FreeDart>('inkveil_vpn_free');
+        try {
+          _proxyStart = lib.lookupFunction<_ProxyStartNative, _ProxyStartDart>('inkveil_proxy_start');
+          _proxyStop = lib.lookupFunction<_NoArgNative, _NoArgDart>('inkveil_proxy_stop');
+          _proxyStatus = lib.lookupFunction<_NoArgNative, _NoArgDart>('inkveil_proxy_status');
+          _proxyPingTcp = lib.lookupFunction<_PingNative, _PingDart>('inkveil_proxy_ping_tcp');
+        } catch (_) {
+          // Optional exports in newer builds of libinkveil_vpn.so
+        }
         _lib = lib;
         return;
       } catch (_) {
@@ -222,6 +249,86 @@ class VpnNativeBridge {
       return NativeVpnResponse.fromJsonString(raw);
     } catch (e) {
       return NativeVpnResponse(ok: false, error: 'Lỗi ping qua tunnel: $e');
+    } finally {
+      calloc.free(targetPtr);
+    }
+  }
+
+  bool get isProxyCoreAvailable {
+    _ensureLoaded();
+    return _proxyStart != null;
+  }
+
+  NativeVpnResponse startProxy({
+    required String mode,
+    String upstreamAddr = '',
+    String username = '',
+    String password = '',
+    String localAddr = '127.0.0.1:10556',
+  }) {
+    _ensureLoaded();
+    if (_proxyStart == null) {
+      return const NativeVpnResponse(
+        ok: false,
+        error: 'Lõi Go proxy chưa có trong libinkveil_vpn.so hiện tại',
+      );
+    }
+    final modePtr = mode.toNativeUtf8();
+    final upstreamPtr = upstreamAddr.toNativeUtf8();
+    final userPtr = username.toNativeUtf8();
+    final passPtr = password.toNativeUtf8();
+    final localPtr = localAddr.toNativeUtf8();
+    try {
+      final raw = _consume(
+        _proxyStart!(modePtr, upstreamPtr, userPtr, passPtr, localPtr),
+      );
+      return NativeVpnResponse.fromJsonString(raw);
+    } catch (e) {
+      return NativeVpnResponse(ok: false, error: 'Lỗi gọi proxy start: $e');
+    } finally {
+      calloc.free(modePtr);
+      calloc.free(upstreamPtr);
+      calloc.free(userPtr);
+      calloc.free(passPtr);
+      calloc.free(localPtr);
+    }
+  }
+
+  NativeVpnResponse stopProxy() {
+    _ensureLoaded();
+    if (_proxyStop == null) {
+      return const NativeVpnResponse(ok: false, error: 'Lõi Go proxy chưa sẵn sàng');
+    }
+    try {
+      return NativeVpnResponse.fromJsonString(_consume(_proxyStop!()));
+    } catch (e) {
+      return NativeVpnResponse(ok: false, error: 'Lỗi gọi proxy stop: $e');
+    }
+  }
+
+  NativeVpnResponse proxyStatus() {
+    _ensureLoaded();
+    if (_proxyStatus == null) {
+      return const NativeVpnResponse(ok: false, error: 'Lõi Go proxy chưa sẵn sàng');
+    }
+    try {
+      return NativeVpnResponse.fromJsonString(_consume(_proxyStatus!()));
+    } catch (e) {
+      return NativeVpnResponse(ok: false, error: 'Lỗi gọi proxy status: $e');
+    }
+  }
+
+  NativeVpnResponse pingProxyTcp(String hostPort, {int timeoutMs = 3000}) {
+    _ensureLoaded();
+    if (_proxyPingTcp == null) {
+      return const NativeVpnResponse(ok: false, error: 'Lõi Go proxy chưa sẵn sàng');
+    }
+    final targetPtr = hostPort.toNativeUtf8();
+    try {
+      final raw = _consume(_proxyPingTcp!(targetPtr, timeoutMs));
+      return NativeVpnResponse.fromJsonString(raw);
+    } catch (e) {
+      return NativeVpnResponse(ok: false, error: 'Lỗi ping qua Go proxy: $e');
     } finally {
       calloc.free(targetPtr);
     }

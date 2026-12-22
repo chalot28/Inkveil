@@ -264,26 +264,29 @@ class _GeminiCompanionOverlayState extends State<GeminiCompanionOverlay> {
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (_isLoading)
-                  const Padding(
-                    padding: EdgeInsets.only(bottom: 6),
-                    child: M3ELoadingIndicator(size: 16, color: M3ETokens.aiIndigo),
+            child: SingleChildScrollView(
+              physics: const NeverScrollableScrollPhysics(),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (_isLoading)
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 4),
+                      child: M3ELoadingIndicator(size: 16, color: M3ETokens.aiIndigo),
+                    ),
+                  Text(
+                    _displayText,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: theme.colorScheme.onSurface.withValues(alpha: 0.9),
+                      height: 1.32,
+                    ),
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
                   ),
-                Text(
-                  _displayText,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    color: theme.colorScheme.onSurface.withValues(alpha: 0.9),
-                    height: 1.38,
-                  ),
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
+                ],
+              ),
             ),
           ),
           const SizedBox(width: 8),
