@@ -8,6 +8,7 @@ import '../models/user.dart';
 import '../widgets/app_snackbar.dart';
 import 'archive_screen.dart';
 import 'login_screen.dart';
+import 'vpn_settings_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final ThemeProvider themeProvider;
@@ -398,6 +399,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           const SizedBox(height: 24),
 
+          // VPN / Tunnel Section
+          _buildSectionHeader('Mạng Riêng Ảo (VPN)', Icons.vpn_lock_rounded),
+          Card(
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: ListTile(
+              leading: Icon(Icons.shield_outlined, color: theme.colorScheme.primary),
+              title: const Text('Tailscale VPN'),
+              subtitle: const Text('Tự nhập cấu hình server, proxy & trạng thái tunnel'),
+              trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (context) => const VpnSettingsScreen(),
+                  ),
+                );
+              },
+            ),
+          ),
+
+          const SizedBox(height: 24),
+
           // Security Section
           _buildSectionHeader('Bảo Mật', Icons.security),
           Card(
@@ -618,7 +641,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Phiên bản 1.0.0',
+                  'Phiên bản 1.1.0',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant.withOpacity(0.7),
                   ),

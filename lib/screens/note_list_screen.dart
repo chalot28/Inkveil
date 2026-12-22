@@ -21,6 +21,7 @@ import '../theme/m3e_tokens.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/rich_text_preview.dart';
+import '../widgets/vpn_status_badge.dart';
 import 'knowledge_graph_screen.dart';
 import 'quill_editor_screen.dart';
 import 'sketch_canvas_screen.dart';
@@ -405,13 +406,21 @@ class _NoteListScreenState extends State<NoteListScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text('Inkveil', style: Theme.of(context).textTheme.displaySmall),
-                const SizedBox(height: 2),
-                Text(
-                  _isSyncing ? 'Đang đồng bộ...' : _getSyncTimeText(),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: colorScheme.onSurface.withValues(alpha: 0.55),
-                  ),
+                const SizedBox(height: 3),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      _isSyncing ? 'Đang đồng bộ...' : _getSyncTimeText(),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colorScheme.onSurface.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    const VpnStatusBadge(),
+                  ],
                 ),
               ],
             ),

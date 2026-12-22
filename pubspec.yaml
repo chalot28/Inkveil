@@ -2,7 +2,7 @@ name: note
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 1.0.2
+version: 1.1.0
 
 environment:
   sdk: ^3.10.1
@@ -40,6 +40,7 @@ dependencies:
   diff_match_patch: ^0.4.1
   google_mlkit_digital_ink_recognition: ^1.0.3
   speech_to_text: ^7.5.0
+  ffi: ^2.2.0
 
 dev_dependencies:
   flutter_test:

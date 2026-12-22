@@ -61,6 +61,8 @@ ios/Runner/GoogleService-Info.plist
 
 # Installers & local worker references
 installers/Output/
+android/.gradle/
+linux/flutter/ephemeral/
 *.exe
 *.apk
 *.aab
@@ -68,23 +70,13 @@ installers/Output/
 ../worker/
 .wrangler/
 
-*.env
-.env.*
-assets/.env
-.dev.vars
-*.pem
-*.p12
-*.jks
-*.keystore
-key.properties
-android/app/google-services.json
-ios/Runner/GoogleService-Info.plist
-
-# Installers & local worker references
-installers/Output/
-*.exe
-*.apk
-*.aab
-*.ipa
-../worker/
-.wrangler/
+# Native VPN Core binaries & local state
+native/vpn_core/dist/
+android/app/src/main/jniLibs/*/libinkveil_vpn.so
+libinkveil_vpn.so
+libinkveil_vpn.h
+libinkveil_vpn.dylib
+inkveil_vpn.dll
+inkveil_tsnet/
+tailscaled.state
+*.tskey
