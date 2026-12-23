@@ -7,14 +7,15 @@ import '../services/screen_security_service.dart';
 
 /// Banking-app-style privacy blur overlay (defense-in-depth).
 ///
-/// Only active when [ScreenSecurityService.effectiveProtected] is `true`
-/// (i.e., either "Chặn chụp màn hình toàn app" is ON or Veil Keep is unlocked).
+/// Active whenever [ScreenSecurityService.effectiveBlur] is `true`
+/// (i.e., either "Tự làm mờ khi rời cửa sổ" is ON or Veil Keep is unlocked).
 ///
 /// - Obscures immediately whenever the app loses focus (`inactive`, `hidden`,
 ///   `paused`) on all platforms.
 /// - On Linux, listens directly to GTK `notify::is-active`, `focus-out-event`,
-///   and `leave-notify-event` so moving the cursor off the window toward a
-///   screenshot button/tray blurs the app before capture.
+///   and (when strict protection is active: Vault unlocked or "Chặn chụp màn
+///   hình toàn app" ON) `leave-notify-event` so moving the cursor off the
+///   window toward a screenshot button/tray blurs the app before capture.
 class PrivacyShieldOverlay extends StatefulWidget {
   final Widget child;
   final bool enabled;
@@ -43,11 +44,14 @@ class _PrivacyShieldOverlayState extends State<PrivacyShieldOverlay>
 
   bool get _shouldObscure {
     if (!widget.enabled) return false;
-    if (!_security.effectiveProtected.value) return false;
+    if (!_security.effectiveBlur.value) return false;
     if (!_isFocused) return true;
     // Strict pointer-leave guard on Linux when Vault is unlocked or global
     // screenshot blocking is enabled.
-    if (!kIsWeb && Platform.isLinux && !_isPointerInside) {
+    if (!kIsWeb &&
+        Platform.isLinux &&
+        _security.effectiveProtected.value &&
+        !_isPointerInside) {
       return true;
     }
     return false;
@@ -66,6 +70,7 @@ class _PrivacyShieldOverlayState extends State<PrivacyShieldOverlay>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _security.effectiveProtected.addListener(_syncObscuredState);
+    _security.effectiveBlur.addListener(_syncObscuredState);
     if (!kIsWeb && Platform.isLinux) {
       _channel.setMethodCallHandler(_handleNativeCall);
     }
@@ -74,6 +79,7 @@ class _PrivacyShieldOverlayState extends State<PrivacyShieldOverlay>
   @override
   void dispose() {
     _security.effectiveProtected.removeListener(_syncObscuredState);
+    _security.effectiveBlur.removeListener(_syncObscuredState);
     if (!kIsWeb && Platform.isLinux) {
       _channel.setMethodCallHandler(null);
     }

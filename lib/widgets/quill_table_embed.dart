@@ -133,8 +133,9 @@ class TableBlockEmbed extends CustomBlockEmbed {
 class TableData {
   final String id;
   final List<List<String>> rows;
+  final List<double>? colWidths;
 
-  const TableData(this.rows, {this.id = ''});
+  const TableData(this.rows, {this.id = '', this.colWidths});
 
   int get rowCount => rows.length;
   int get colCount => rows.isEmpty ? 0 : rows.first.length;
@@ -164,6 +165,15 @@ class TableData {
             .map((r) => r.map((cell) => cell?.toString() ?? '').toList())
             .toList();
         final id = decoded['id'] is String ? decoded['id'] as String : '';
+        List<double>? colWidths;
+        if (decoded['colWidths'] is List) {
+          final parsedWidths = (decoded['colWidths'] as List)
+              .map((w) => w is num ? w.toDouble().clamp(60.0, 1200.0) : null)
+              .toList();
+          if (parsedWidths.every((w) => w != null) && parsedWidths.isNotEmpty) {
+            colWidths = parsedWidths.cast<double>();
+          }
+        }
         if (parsed.isNotEmpty) {
           final maxCols = parsed
               .map((r) => r.length)
@@ -173,7 +183,10 @@ class TableData {
               row.add('');
             }
           }
-          return TableData(parsed, id: id);
+          if (colWidths != null && colWidths.length != maxCols) {
+            colWidths = null;
+          }
+          return TableData(parsed, id: id, colWidths: colWidths);
         }
       }
     } catch (_) {
@@ -185,28 +198,34 @@ class TableData {
   Map<String, dynamic> toJson() => {
         if (id.isNotEmpty) 'id': id,
         'rows': rows,
+        if (colWidths != null)
+          'colWidths': colWidths!.map((w) => double.parse(w.toStringAsFixed(1))).toList(),
       };
 
-  TableData copyWithId(String nextId) => TableData(rows, id: nextId);
+  TableData copyWithId(String nextId) =>
+      TableData(rows, id: nextId, colWidths: colWidths);
+
+  TableData copyWithColWidths(List<double>? nextWidths) =>
+      TableData(rows, id: id, colWidths: nextWidths);
 
   TableData copyWithCell(int r, int c, String value) {
     final next = rows.map((row) => List<String>.from(row)).toList();
     next[r][c] = value;
-    return TableData(next, id: id);
+    return TableData(next, id: id, colWidths: colWidths);
   }
 
   TableData addRow() {
     final cols = colCount > 0 ? colCount : 2;
     final next = rows.map((row) => List<String>.from(row)).toList()
       ..add(List.filled(cols, ''));
-    return TableData(next, id: id);
+    return TableData(next, id: id, colWidths: colWidths);
   }
 
   TableData removeLastRow() {
     if (rows.length <= 1) return this;
     final next = rows.map((row) => List<String>.from(row)).toList()
       ..removeLast();
-    return TableData(next, id: id);
+    return TableData(next, id: id, colWidths: colWidths);
   }
 
   TableData addColumn() {
@@ -218,7 +237,8 @@ class TableData {
         r == 0 ? 'Cột $nextCol' : '',
       ]);
     }
-    return TableData(next, id: id);
+    final nextWidths = colWidths != null ? [...colWidths!, 128.0] : null;
+    return TableData(next, id: id, colWidths: nextWidths);
   }
 
   TableData removeLastColumn() {
@@ -226,7 +246,10 @@ class TableData {
     final next = rows
         .map((row) => row.sublist(0, row.length - 1))
         .toList();
-    return TableData(next, id: id);
+    final nextWidths = colWidths != null && colWidths!.length > 1
+        ? colWidths!.sublist(0, colWidths!.length - 1)
+        : null;
+    return TableData(next, id: id, colWidths: nextWidths);
   }
 }
 
@@ -485,6 +508,76 @@ class _InteractiveTableWidgetState extends State<_InteractiveTableWidget> {
   bool _isFlushing = false;
   bool _isDisposed = false;
   Timer? _flushTimer;
+  int? _hoveredDivider;
+  int? _draggingDivider;
+
+  static const double _minResizableColWidth = 72.0;
+  static const double _maxResizableColWidth = 900.0;
+  static const double _defaultMinColWidth = 128.0;
+  static const double _resizeHandleHitWidth = 10.0;
+
+  List<double> _resolveColumnWidths(double availableWidth) {
+    final colCount = _data.colCount;
+    if (colCount <= 0) return const [];
+    final custom = _data.colWidths;
+    if (custom != null && custom.length == colCount) {
+      return List<double>.from(custom);
+    }
+    final width = (colCount * _defaultMinColWidth) < availableWidth
+        ? availableWidth / colCount
+        : _defaultMinColWidth;
+    return List<double>.filled(colCount, width);
+  }
+
+  void _onDividerDragUpdate(
+    int colIndex,
+    double delta,
+    double availableWidth,
+    List<double> currentWidths,
+  ) {
+    if (delta == 0) return;
+    final next = List<double>.from(currentWidths);
+    final totalBefore = next.fold<double>(0, (sum, w) => sum + w);
+    final isInnerDivider = colIndex < next.length - 1;
+    final fitsContainer = totalBefore <= availableWidth + 1.0;
+
+    if (isInnerDivider && fitsContainer) {
+      // Split-resize between adjacent columns so the table stays flush with
+      // the container edges.
+      final maxDelta = (next[colIndex + 1] - _minResizableColWidth)
+          .clamp(0.0, _maxResizableColWidth);
+      final minDelta = (_minResizableColWidth - next[colIndex])
+          .clamp(-_maxResizableColWidth, 0.0);
+      final clamped = delta.clamp(minDelta, maxDelta);
+      if (clamped == 0) return;
+      next[colIndex] += clamped;
+      next[colIndex + 1] -= clamped;
+    } else {
+      next[colIndex] = (next[colIndex] + delta)
+          .clamp(_minResizableColWidth, _maxResizableColWidth);
+    }
+
+    setState(() {
+      _data = _data.copyWithColWidths(next);
+      _isDirty = true;
+    });
+  }
+
+  void _onDividerDragEnd() {
+    setState(() => _draggingDivider = null);
+    if (_isDirty) {
+      _flushToDocument();
+    }
+  }
+
+  void _resetColumnWidths() {
+    if (_data.colWidths == null) return;
+    setState(() {
+      _data = _data.copyWithColWidths(null);
+      _isDirty = true;
+    });
+    _flushToDocument();
+  }
 
   @override
   void initState() {
@@ -715,81 +808,162 @@ class _InteractiveTableWidgetState extends State<_InteractiveTableWidget> {
             children: [
               LayoutBuilder(
                 builder: (context, constraints) {
-                  const double minColWidth = 128;
                   final colCount = _data.colCount;
                   final availableWidth = constraints.maxWidth.isFinite
                       ? constraints.maxWidth
-                      : colCount * minColWidth;
-                  final colWidth =
-                      colCount > 0 && (colCount * minColWidth) < availableWidth
-                          ? availableWidth / colCount
-                          : minColWidth;
+                      : colCount * _defaultMinColWidth;
+                  final colWidths = _resolveColumnWidths(availableWidth);
+                  final totalWidth = colWidths.fold<double>(
+                    0,
+                    (sum, w) => sum + w,
+                  );
+
+                  final columnWidthMap = <int, TableColumnWidth>{
+                    for (var i = 0; i < colWidths.length; i++)
+                      i: FixedColumnWidth(colWidths[i]),
+                  };
+
+                  final dividerPositions = <double>[];
+                  double acc = 0;
+                  for (var c = 0; c < colWidths.length; c++) {
+                    acc += colWidths[c];
+                    dividerPositions.add(acc);
+                  }
 
                   return SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
-                    child: Table(
-                      defaultColumnWidth: FixedColumnWidth(colWidth),
-                      border: TableBorder.symmetric(
-                        inside: BorderSide(color: borderColor, width: 0.8),
+                    child: SizedBox(
+                      width: totalWidth,
+                      child: Stack(
+                        children: [
+                          Table(
+                            columnWidths: columnWidthMap,
+                            border: TableBorder.symmetric(
+                              inside: BorderSide(color: borderColor, width: 0.8),
+                            ),
+                            children: List.generate(_data.rowCount, (r) {
+                              final isHeader = r == 0;
+                              return TableRow(
+                                key: ValueKey('row_${widget.tableId}_$r'),
+                                decoration: isHeader
+                                    ? BoxDecoration(
+                                        color: cs.primaryContainer
+                                            .withValues(alpha: 0.45),
+                                      )
+                                    : null,
+                                children: List.generate(_data.colCount, (c) {
+                                  return TextField(
+                                    key: ValueKey(
+                                        'cell_${widget.tableId}_${r}_$c'),
+                                    controller: _controllers[r][c],
+                                    focusNode: _focusNodes[r][c],
+                                    readOnly: widget.readOnly,
+                                    minLines: 1,
+                                    maxLines: isHeader ? 2 : 5,
+                                    textInputAction: TextInputAction.next,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: isHeader
+                                          ? FontWeight.w600
+                                          : FontWeight.w400,
+                                      color: isHeader
+                                          ? cs.onPrimaryContainer
+                                          : cs.onSurface,
+                                    ),
+                                    decoration: InputDecoration(
+                                      border: InputBorder.none,
+                                      isDense: true,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 10,
+                                      ),
+                                      hintText: '...',
+                                      hintStyle: TextStyle(
+                                        color:
+                                            cs.outline.withValues(alpha: 0.6),
+                                      ),
+                                    ),
+                                    onChanged: (val) {
+                                      _data = _data.copyWithCell(r, c, val);
+                                      _isDirty = true;
+                                      _scheduleFlush();
+                                    },
+                                    onSubmitted: (_) {
+                                      if (c + 1 < _data.colCount) {
+                                        _focusCell(r, c + 1);
+                                      } else if (r + 1 < _data.rowCount) {
+                                        _focusCell(r + 1, 0);
+                                      } else {
+                                        _flushToDocument();
+                                        FocusScope.of(context).unfocus();
+                                      }
+                                    },
+                                  );
+                                }),
+                              );
+                            }),
+                          ),
+                          if (!widget.readOnly)
+                            for (var c = 0; c < dividerPositions.length; c++)
+                              Positioned(
+                                left: c == dividerPositions.length - 1
+                                    ? null
+                                    : dividerPositions[c] -
+                                        _resizeHandleHitWidth / 2,
+                                right: c == dividerPositions.length - 1
+                                    ? 0
+                                    : null,
+                                top: 0,
+                                bottom: 0,
+                                width: c == dividerPositions.length - 1
+                                    ? _resizeHandleHitWidth / 2 + 2
+                                    : _resizeHandleHitWidth,
+                                child: MouseRegion(
+                                  cursor: SystemMouseCursors.resizeColumn,
+                                  onEnter: (_) =>
+                                      setState(() => _hoveredDivider = c),
+                                  onExit: (_) {
+                                    if (_hoveredDivider == c) {
+                                      setState(() => _hoveredDivider = null);
+                                    }
+                                  },
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.translucent,
+                                    onHorizontalDragStart: (_) =>
+                                        setState(() => _draggingDivider = c),
+                                    onHorizontalDragUpdate: (details) =>
+                                        _onDividerDragUpdate(
+                                      c,
+                                      details.delta.dx,
+                                      availableWidth,
+                                      colWidths,
+                                    ),
+                                    onHorizontalDragEnd: (_) =>
+                                        _onDividerDragEnd(),
+                                    onHorizontalDragCancel: () =>
+                                        _onDividerDragEnd(),
+                                    onDoubleTap: _resetColumnWidths,
+                                    child: Align(
+                                      alignment:
+                                          c == dividerPositions.length - 1
+                                              ? Alignment.centerRight
+                                              : Alignment.center,
+                                      child: AnimatedContainer(
+                                        duration:
+                                            const Duration(milliseconds: 100),
+                                        width: (_hoveredDivider == c ||
+                                                _draggingDivider == c)
+                                            ? 2.5
+                                            : 0,
+                                        color: cs.primary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                        ],
                       ),
-                      children: List.generate(_data.rowCount, (r) {
-                        final isHeader = r == 0;
-                        return TableRow(
-                          key: ValueKey('row_${widget.tableId}_$r'),
-                          decoration: isHeader
-                              ? BoxDecoration(
-                                  color: cs.primaryContainer
-                                      .withValues(alpha: 0.45),
-                                )
-                              : null,
-                          children: List.generate(_data.colCount, (c) {
-                            return TextField(
-                              key: ValueKey('cell_${widget.tableId}_${r}_$c'),
-                              controller: _controllers[r][c],
-                              focusNode: _focusNodes[r][c],
-                              readOnly: widget.readOnly,
-                              minLines: 1,
-                              maxLines: isHeader ? 2 : 5,
-                              textInputAction: TextInputAction.next,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight:
-                                    isHeader ? FontWeight.w600 : FontWeight.w400,
-                                color: isHeader
-                                    ? cs.onPrimaryContainer
-                                    : cs.onSurface,
-                              ),
-                              decoration: InputDecoration(
-                                border: InputBorder.none,
-                                isDense: true,
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 10,
-                                ),
-                                hintText: '...',
-                                hintStyle: TextStyle(
-                                  color: cs.outline.withValues(alpha: 0.6),
-                                ),
-                              ),
-                              onChanged: (val) {
-                                _data = _data.copyWithCell(r, c, val);
-                                _isDirty = true;
-                                _scheduleFlush();
-                              },
-                              onSubmitted: (_) {
-                                if (c + 1 < _data.colCount) {
-                                  _focusCell(r, c + 1);
-                                } else if (r + 1 < _data.rowCount) {
-                                  _focusCell(r + 1, 0);
-                                } else {
-                                  _flushToDocument();
-                                  FocusScope.of(context).unfocus();
-                                }
-                              },
-                            );
-                          }),
-                        );
-                      }),
                     ),
                   );
                 },

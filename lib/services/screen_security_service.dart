@@ -20,6 +20,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///   app still obscures content via `PrivacyShieldOverlay` when unfocused.
 class ScreenSecurityService {
   static const String _prefKey = 'inkveil_block_all_screenshots';
+  static const String _blurPrefKey = 'inkveil_blur_on_unfocus';
   static const MethodChannel _desktopChannel =
       MethodChannel('inkveil/screen_security');
 
@@ -30,12 +31,15 @@ class ScreenSecurityService {
   ScreenSecurityService._internal();
 
   final ValueNotifier<bool> blockAll = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> blurOnUnfocus = ValueNotifier<bool>(true);
   final ValueNotifier<bool> effectiveProtected = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> effectiveBlur = ValueNotifier<bool>(true);
   bool _vaultActive = false;
   bool _initialized = false;
   bool? _lastApplied;
 
   bool get isEffectiveProtected => blockAll.value || _vaultActive;
+  bool get isEffectiveBlur => blurOnUnfocus.value || _vaultActive;
 
   /// Loads persisted setting and applies initial protection state.
   Future<void> initialize() async {
@@ -44,8 +48,10 @@ class ScreenSecurityService {
     try {
       final prefs = await SharedPreferences.getInstance();
       blockAll.value = prefs.getBool(_prefKey) ?? false;
+      blurOnUnfocus.value = prefs.getBool(_blurPrefKey) ?? true;
     } catch (_) {
       blockAll.value = false;
+      blurOnUnfocus.value = true;
     }
     await _apply();
   }
@@ -56,6 +62,17 @@ class ScreenSecurityService {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_prefKey, enabled);
+    } catch (_) {}
+    await _apply();
+  }
+
+  /// Toggles privacy blur when leaving the app window.
+  /// Never turns off blur while the secure Vault is unlocked.
+  Future<void> setBlurOnUnfocus(bool enabled) async {
+    blurOnUnfocus.value = enabled;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_blurPrefKey, enabled);
     } catch (_) {}
     await _apply();
   }
@@ -72,6 +89,10 @@ class ScreenSecurityService {
     final enabled = isEffectiveProtected;
     if (effectiveProtected.value != enabled) {
       effectiveProtected.value = enabled;
+    }
+    final blurEnabled = isEffectiveBlur;
+    if (effectiveBlur.value != blurEnabled) {
+      effectiveBlur.value = blurEnabled;
     }
     if (_lastApplied == enabled) return;
     _lastApplied = enabled;

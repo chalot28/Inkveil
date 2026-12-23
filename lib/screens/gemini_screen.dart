@@ -64,15 +64,13 @@ class _GeminiScreenState extends State<GeminiScreen> {
     _loadSessions();
     _scrollController.addListener(_scrollListener);
 
-    // Handle initial note context if provided
+    // Handle initial note context silently without pre-filling the input box
     if (widget.initialNote != null) {
-      final title = widget.initialNote!['title'] ?? 'Ghi chú';
-      final content = widget.initialNote!['content'] ?? '';
-      if (title.isNotEmpty) {
-        _mentionedNotes[title] = content;
-        _textController.text = 'Hãy giúp tôi với ghi chú @"$title"';
-        _selectedMode = AiMode.noteExpert;
-      }
+      final rawTitle = (widget.initialNote!['title'] ?? '').toString().trim();
+      final title = rawTitle.isEmpty ? 'Không có tiêu đề' : rawTitle;
+      final content = (widget.initialNote!['content'] ?? '').toString();
+      _mentionedNotes[title] = content;
+      _selectedMode = AiMode.noteExpert;
     }
   }
 
@@ -433,6 +431,20 @@ class _GeminiScreenState extends State<GeminiScreen> {
           match.group(0)!,
           '\n\n--- Nội dung ghi chú "$noteTitle" ---\n$noteContent\n--- Kết thúc ghi chú ---\n\n'
         );
+      }
+    }
+
+    // Automatically attach the currently open note context when invoked from
+    // an editor split-view so the user doesn't need to @mention or prefill.
+    if (widget.initialNote != null) {
+      final rawTitle = (widget.initialNote!['title'] ?? '').toString().trim();
+      final displayTitle = rawTitle.isEmpty ? 'Không có tiêu đề' : rawTitle;
+      final currentContent = (widget.initialNote!['content'] ?? '').toString();
+      final alreadyMentioned = message.contains('@"$displayTitle"');
+      if (!alreadyMentioned &&
+          (rawTitle.isNotEmpty || currentContent.trim().isNotEmpty)) {
+        processedMessage =
+            '--- Ngữ cảnh ghi chú đang mở: "$displayTitle" ---\n$currentContent\n--- Kết thúc ghi chú ---\n\n$processedMessage';
       }
     }
 
@@ -1430,6 +1442,49 @@ class _GeminiScreenState extends State<GeminiScreen> {
                   ),
                 ),
 
+              // Attached active note context chip (when opened from editor)
+              if (widget.initialNote != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.primaryContainer
+                            .withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.description_outlined,
+                            size: 14,
+                            color: theme.colorScheme.onPrimaryContainer,
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              'Ngữ cảnh: ${(widget.initialNote!['title'] ?? '').toString().trim().isEmpty ? 'Không có tiêu đề' : widget.initialNote!['title']}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: theme.colorScheme.onPrimaryContainer,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
               // Input Bar
               Container(
                 padding: const EdgeInsets.all(8.0),
@@ -1469,14 +1524,16 @@ class _GeminiScreenState extends State<GeminiScreen> {
                             maxLines: 5,
                             minLines: 1,
                             decoration: InputDecoration(
-                              hintText: _selectedMode == AiMode.chat 
-                                  ? 'Nhập tin nhắn...' 
-                                  : (_selectedMode == AiMode.summary || 
-                                     _selectedMode == AiMode.noteExpert)
-                                      ? 'Nhập yêu cầu hoặc gõ @ để chọn ghi chú...'
-                                      : _selectedMode == AiMode.translate 
-                                          ? 'Nhập văn bản cần dịch sang $_targetLanguage...'
-                                          : 'Nhập yêu cầu ${_getModeName(_selectedMode).toLowerCase()}...',
+                              hintText: widget.initialNote != null
+                                  ? 'Hỏi AI về ghi chú này...'
+                                  : _selectedMode == AiMode.chat 
+                                      ? 'Nhập tin nhắn...' 
+                                      : (_selectedMode == AiMode.summary || 
+                                         _selectedMode == AiMode.noteExpert)
+                                          ? 'Nhập yêu cầu hoặc gõ @ để chọn ghi chú...'
+                                          : _selectedMode == AiMode.translate 
+                                              ? 'Nhập văn bản cần dịch sang $_targetLanguage...'
+                                              : 'Nhập yêu cầu ${_getModeName(_selectedMode).toLowerCase()}...',
                               border: InputBorder.none,
                               isDense: true,
                               contentPadding: const EdgeInsets.symmetric(vertical: 10),

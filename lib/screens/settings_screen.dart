@@ -631,30 +631,84 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ValueListenableBuilder<bool>(
             valueListenable: ScreenSecurityService().blockAll,
             builder: (context, blockAll, _) {
+              final isLinux = Platform.isLinux;
               return SwitchListTile(
                 contentPadding:
                     const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
                 secondary: Icon(
-                  blockAll
+                  (!isLinux && blockAll)
                       ? Icons.no_photography_rounded
                       : Icons.no_photography_outlined,
-                  color: blockAll ? cs.primary : cs.onSurfaceVariant,
+                  color: isLinux
+                      ? cs.onSurfaceVariant.withValues(alpha: 0.4)
+                      : (blockAll ? cs.primary : cs.onSurfaceVariant),
                 ),
-                title: const Text('Chặn chụp màn hình toàn app'),
+                title: Text(
+                  'Chặn chụp màn hình toàn app',
+                  style: isLinux
+                      ? TextStyle(
+                          color: cs.onSurface.withValues(alpha: 0.45),
+                        )
+                      : null,
+                ),
                 subtitle: Text(
-                  Platform.isLinux
-                      ? 'Tự làm mờ khi rời cửa sổ (Linux không hỗ trợ chặn cứng)'
+                  isLinux
+                      ? 'Linux không hỗ trợ chặn chụp cứng'
                       : 'Ngăn chụp & quay màn hình trên toàn bộ ứng dụng',
+                  style: isLinux
+                      ? TextStyle(
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.55),
+                        )
+                      : null,
                 ),
-                value: blockAll,
+                value: isLinux ? false : blockAll,
+                onChanged: isLinux
+                    ? null
+                    : (value) async {
+                        await ScreenSecurityService().setBlockAll(value);
+                        if (context.mounted) {
+                          AppSnackBar.success(
+                            context,
+                            value
+                                ? 'Đã bật chặn chụp màn hình toàn app'
+                                : 'Đã tắt chặn chụp màn hình toàn app',
+                          );
+                        }
+                      },
+              );
+            },
+          ),
+          Divider(
+            height: 1,
+            indent: 54,
+            endIndent: 18,
+            color: cs.outlineVariant.withValues(alpha: 0.4),
+          ),
+          ValueListenableBuilder<bool>(
+            valueListenable: ScreenSecurityService().blurOnUnfocus,
+            builder: (context, blurOnUnfocus, _) {
+              return SwitchListTile(
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+                secondary: Icon(
+                  blurOnUnfocus
+                      ? Icons.blur_on_rounded
+                      : Icons.blur_off_outlined,
+                  color: blurOnUnfocus ? cs.primary : cs.onSurfaceVariant,
+                ),
+                title: const Text('Tự làm mờ khi rời cửa sổ'),
+                subtitle: const Text(
+                  'Làm mờ toàn bộ ứng dụng khi rời cửa sổ hoặc chuyển tab',
+                ),
+                value: blurOnUnfocus,
                 onChanged: (value) async {
-                  await ScreenSecurityService().setBlockAll(value);
+                  await ScreenSecurityService().setBlurOnUnfocus(value);
                   if (context.mounted) {
                     AppSnackBar.success(
                       context,
                       value
-                          ? 'Đã bật chặn chụp màn hình toàn app'
-                          : 'Đã tắt chặn chụp màn hình toàn app',
+                          ? 'Đã bật tự làm mờ khi rời cửa sổ'
+                          : 'Đã tắt tự làm mờ (vẫn áp dụng cho Veil Keep)',
                     );
                   }
                 },

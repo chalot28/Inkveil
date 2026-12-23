@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -53,6 +54,13 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   bool _hasChanges = false;
   bool _isCompanionOpen = false;
   bool _isAiProcessing = false;
+  bool _hasSavedOnce = false;
+  bool _exitSyncTriggered = false;
+  int? _noteId;
+  int _saveGeneration = 0;
+  Timer? _autoSaveTimer;
+  StreamSubscription? _docChangesSub;
+  static const Duration _autoSaveDelay = Duration(milliseconds: 1200);
   OverlayEntry? _selectionOverlay;
   final GlobalKey _editorAreaKey = GlobalKey();
   Offset? _pointerDownPos;
@@ -70,7 +78,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   List<DuplicateCandidate> _duplicates = [];
 
   bool get _isMobilePlatform => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
-  bool get _isEditing => widget.note?.id != null;
+  bool get _isEditing => _noteId != null;
   bool get _isLocked =>
       (_passwordHash != null && _passwordHash!.isNotEmpty) ||
       (_password != null && _password!.isNotEmpty);
@@ -79,6 +87,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   @override
   void initState() {
     super.initState();
+    _noteId = widget.note?.id;
     _titleController = TextEditingController(text: widget.note?.title ?? '');
     _password = widget.note?.password;
     _passwordHash = widget.note?.passwordHash;
@@ -90,7 +99,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _loadLinksContext();
 
     _titleController.addListener(_onTextChanged);
-    _quillController.document.changes.listen((_) => _onTextChanged());
+    _docChangesSub =
+        _quillController.document.changes.listen((_) => _onTextChanged());
     _quillController.addListener(_onSelectionChanged);
   }
 
@@ -154,9 +164,70 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         setState(() => _duplicates = matches);
       }
     }
+    _markDirty();
+  }
+
+  void _markDirty() {
+    _saveGeneration++;
     if (!_hasChanges) {
       setState(() => _hasChanges = true);
     }
+    _scheduleAutoSave();
+  }
+
+  void _scheduleAutoSave() {
+    _autoSaveTimer?.cancel();
+    _autoSaveTimer = Timer(_autoSaveDelay, () {
+      if (mounted && _hasChanges && !_isSaving) {
+        _saveNote(isManual: false);
+      }
+    });
+  }
+
+  Note? _buildNoteSnapshot() {
+    final title = _titleController.text.trim();
+    final plainText = _quillController.document.toPlainText().trim();
+    if (title.isEmpty && plainText.isEmpty) {
+      return null;
+    }
+    final jsonContent = jsonEncode(_quillController.document.toDelta().toJson());
+    final now = DateTime.now();
+    return Note(
+      id: _noteId,
+      title: title.isEmpty ? 'Không có tiêu đề' : title,
+      content: jsonContent,
+      createdAt: widget.note?.createdAt ?? now,
+      updatedAt: now,
+      password: _password,
+      passwordHash: _passwordHash,
+      isFavorite: widget.note?.isFavorite ?? false,
+      isPinned: _isPinned,
+      isVault: _isVault,
+      tags: List<String>.from(_tags),
+      userId: widget.note?.userId,
+    );
+  }
+
+  void _flushAndSyncOnExit() {
+    if (_exitSyncTriggered) return;
+    _autoSaveTimer?.cancel();
+    _tableGuard.flushActiveTable();
+    if (!_hasChanges) return;
+    final snapshot = _buildNoteSnapshot();
+    if (snapshot == null) return;
+    _exitSyncTriggered = true;
+    final isNew = _noteId == null;
+    final callback = widget.onSavedInWorkspace;
+    _syncService
+        .saveNote(snapshot, isNew: isNew, waitForSync: true)
+        .then((result) {
+      if (result.success && result.id != null) {
+        _noteId = result.id;
+      }
+      callback?.call();
+    }).catchError((e) {
+      debugPrint('Auto-sync on exit failed: $e');
+    });
   }
 
   void _onSelectionChanged() {
@@ -445,6 +516,9 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
   @override
   void dispose() {
+    _flushAndSyncOnExit();
+    _autoSaveTimer?.cancel();
+    _docChangesSub?.cancel();
     _removeSelectionOverlay();
     _titleController.dispose();
     _quillController.removeListener(_onSelectionChanged);
@@ -454,39 +528,25 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     super.dispose();
   }
 
-  Future<void> _saveNote() async {
+  Future<void> _saveNote({bool isManual = true}) async {
+    _autoSaveTimer?.cancel();
     _tableGuard.flushActiveTable();
-    final title = _titleController.text.trim();
-    final plainText = _quillController.document.toPlainText().trim();
+    final noteToSave = _buildNoteSnapshot();
 
-    if (title.isEmpty && plainText.isEmpty) {
-      AppSnackBar.warning(context, 'Vui lòng nhập tiêu đề hoặc nội dung');
+    if (noteToSave == null) {
+      if (isManual && mounted) {
+        AppSnackBar.warning(context, 'Vui lòng nhập tiêu đề hoặc nội dung');
+      }
       return;
     }
 
+    final genAtStart = _saveGeneration;
+    final isNew = _noteId == null;
     setState(() => _isSaving = true);
     try {
-      final jsonContent = jsonEncode(_quillController.document.toDelta().toJson());
-      final now = DateTime.now();
-
-      final noteToSave = Note(
-        id: widget.note?.id,
-        title: title.isEmpty ? 'Không có tiêu đề' : title,
-        content: jsonContent,
-        createdAt: widget.note?.createdAt ?? now,
-        updatedAt: now,
-        password: _password,
-        passwordHash: _passwordHash,
-        isFavorite: widget.note?.isFavorite ?? false,
-        isPinned: _isPinned,
-        isVault: _isVault,
-        tags: _tags,
-        userId: widget.note?.userId,
-      );
-
-      if (_isEditing && widget.note != null) {
+      if (isManual && _isEditing && widget.note != null) {
         await _localDb.saveNoteRevision(NoteRevision(
-          noteId: widget.note!.id!,
+          noteId: _noteId!,
           title: widget.note!.title,
           content: widget.note!.content,
           label: 'Trước khi lưu',
@@ -494,20 +554,40 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         ));
       }
 
-      await _syncService.saveNote(noteToSave, isNew: !_isEditing);
+      final result = await _syncService.saveNote(
+        noteToSave,
+        isNew: isNew,
+        waitForSync: isManual,
+      );
+
+      if (result.success && result.id != null) {
+        _noteId = result.id;
+      }
 
       if (mounted) {
-        AppSnackBar.success(context, 'Đã lưu & mã hóa XChaCha20');
-        if (widget.embedded) {
+        setState(() {
+          _hasSavedOnce = true;
+          if (_saveGeneration == genAtStart) {
+            _hasChanges = false;
+          }
+        });
+        if (isManual) {
+          AppSnackBar.success(context, 'Đã lưu & mã hóa XChaCha20');
           widget.onSavedInWorkspace?.call();
-        } else {
-          Navigator.pop(context, true);
         }
       }
     } catch (e) {
-      if (mounted) AppSnackBar.error(context, 'Lỗi khi lưu: $e');
+      if (isManual && mounted) {
+        AppSnackBar.error(context, 'Lỗi khi lưu: $e');
+      }
     } finally {
-      if (mounted) setState(() => _isSaving = false);
+      if (mounted) {
+        setState(() => _isSaving = false);
+        // If user kept typing while saving, schedule another auto-save.
+        if (_hasChanges) {
+          _scheduleAutoSave();
+        }
+      }
     }
   }
 
@@ -788,9 +868,48 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     final colorScheme = Theme.of(context).colorScheme;
     final isWide = MediaQuery.of(context).size.width >= 900;
 
-    return Scaffold(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          _flushAndSyncOnExit();
+        }
+      },
+      child: Scaffold(
       appBar: AppBar(
-        title: Text(_isEditing ? 'Chỉnh sửa' : 'Ghi chú'),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(_isEditing ? 'Chỉnh sửa' : 'Ghi chú'),
+            const SizedBox(width: 10),
+            if (_isSaving)
+              Text(
+                'Đang lưu...',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: colorScheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w400,
+                ),
+              )
+            else if (_hasChanges)
+              Text(
+                'Chưa lưu',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: colorScheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w400,
+                ),
+              )
+            else if (_hasSavedOnce)
+              Text(
+                'Đã tự lưu',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: M3ETokens.vaultSafeEmerald,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+          ],
+        ),
         actions: [
           if (!_aiBlocked)
             IconButton(
@@ -909,13 +1028,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
           if (_isSaving)
             const Padding(
               padding: EdgeInsets.all(14),
-              child: M3ELoadingIndicator(size: 20),
-            )
-          else
-            IconButton(
-              tooltip: 'Lưu ghi chú',
-              icon: const Icon(Icons.check),
-              onPressed: _saveNote,
+              child: M3ELoadingIndicator(size: 18),
             ),
         ],
       ),
@@ -1158,6 +1271,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               ),
             ),
         ],
+      ),
       ),
     );
   }
