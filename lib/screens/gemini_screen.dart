@@ -521,7 +521,7 @@ class _GeminiScreenState extends State<GeminiScreen> {
         setState(() {
            _chatHistory.add({
             'role': 'model',
-            'message': 'Đã xảy ra lỗi khi kết nối với Groq AI.',
+            'message': 'Đã xảy ra lỗi khi kết nối với Inkveil AI.',
           });
         });
       }
@@ -1228,8 +1228,8 @@ class _GeminiScreenState extends State<GeminiScreen> {
       appBar: AppBar(
         title: Column(
           children: [
-            const Text('Trợ lý AI'),
-            Text('Tự động công cụ • Groq', style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.primary)),
+            const Text('Inkveil AI'),
+            Text('Trợ lý ghi chú thông minh', style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.primary)),
           ],
         ),
         centerTitle: true,
@@ -1274,7 +1274,7 @@ class _GeminiScreenState extends State<GeminiScreen> {
                             ),
                             const SizedBox(height: 16),
                             Text(
-                              'Bắt đầu ${_getModeName(_selectedMode).toLowerCase()} với Groq AI',
+                              'Bắt đầu ${_getModeName(_selectedMode).toLowerCase()} với Inkveil AI',
                               style: TextStyle(
                                 fontSize: 18,
                                 color: theme.colorScheme.onSurfaceVariant,

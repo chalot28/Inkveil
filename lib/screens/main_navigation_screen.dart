@@ -104,43 +104,155 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   }
 
   Widget _buildMobileLayout(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final items = <_NavItemData>[
+      const _NavItemData(
+        icon: Icons.note_outlined,
+        selectedIcon: Icons.note_rounded,
+        label: 'Ghi chú',
+      ),
+      const _NavItemData(
+        icon: Icons.star_outline_rounded,
+        selectedIcon: Icons.star_rounded,
+        label: 'Yêu thích',
+      ),
+      const _NavItemData(
+        icon: Icons.auto_awesome_outlined,
+        selectedIcon: Icons.auto_awesome_rounded,
+        label: 'Trợ lý',
+      ),
+      const _NavItemData(
+        icon: Icons.shield_outlined,
+        selectedIcon: Icons.shield_rounded,
+        label: 'Vault',
+      ),
+      const _NavItemData(
+        icon: Icons.settings_outlined,
+        selectedIcon: Icons.settings_rounded,
+        label: 'Cài đặt',
+      ),
+    ];
+
     return Scaffold(
       body: _screens[_selectedIndex],
-      bottomNavigationBar: NavigationBar(
-        backgroundColor: colorScheme.surfaceContainerLow,
-        indicatorColor: colorScheme.primaryContainer.withValues(alpha: 0.65),
+      bottomNavigationBar: _M3EBottomNavBar(
+        items: items,
         selectedIndex: _selectedIndex,
-        onDestinationSelected: _onItemTapped,
-        destinations: <NavigationDestination>[
-          const NavigationDestination(
-            icon: Icon(Icons.note_outlined),
-            selectedIcon: Icon(Icons.note),
-            label: 'Ghi chú',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.star_outline),
-            selectedIcon: Icon(Icons.star),
-            label: 'Yêu thích',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.auto_awesome_outlined),
-            selectedIcon: Icon(Icons.auto_awesome, color: M3ETokens.aiIndigo),
-            label: 'Trợ lý',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.shield_outlined),
-            selectedIcon: Icon(Icons.shield, color: M3ETokens.vaultSafeEmerald),
-            label: 'Vault',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings),
-            label: 'Cài đặt',
-          ),
-        ],
+        onSelected: _onItemTapped,
       ),
     );
   }
+}
 
+class _NavItemData {
+  final IconData icon;
+  final IconData selectedIcon;
+  final String label;
+
+  const _NavItemData({
+    required this.icon,
+    required this.selectedIcon,
+    required this.label,
+  });
+}
+
+/// Material 3 Expressive (M3E) floating short bottom navigation bar.
+/// Uses balanced horizontal margins, adaptive capsule indicators (never
+/// touching screen edges on narrow viewports), semantic accent pills, and
+/// expressive spring icon bounce.
+class _M3EBottomNavBar extends StatelessWidget {
+  final List<_NavItemData> items;
+  final int selectedIndex;
+  final ValueChanged<int> onSelected;
+
+  const _M3EBottomNavBar({
+    required this.items,
+    required this.selectedIndex,
+    required this.onSelected,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+        child: Container(
+          height: 58,
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+          decoration: BoxDecoration(
+            color: isDark ? cs.surfaceContainer : cs.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+            border: Border.all(
+              color: cs.outlineVariant.withValues(alpha: isDark ? 0.25 : 0.42),
+              width: 0.8,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.32 : 0.08),
+                blurRadius: 18,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Row(
+            children: List.generate(items.length, (i) {
+              final item = items[i];
+              final isSelected = i == selectedIndex;
+              final pillColor = isSelected
+                  ? cs.primaryContainer.withValues(alpha: isDark ? 0.88 : 0.82)
+                  : Colors.transparent;
+              final activeFg = cs.onPrimaryContainer;
+              final inactiveFg = cs.onSurfaceVariant;
+
+              return Expanded(
+                child: Tooltip(
+                  message: item.label,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      onTap: () => onSelected(i),
+                      borderRadius: BorderRadius.circular(
+                        M3ETokens.chipPillRadius,
+                      ),
+                      splashColor: cs.primary.withValues(alpha: 0.12),
+                      highlightColor: Colors.transparent,
+                      child: Center(
+                        child: AnimatedContainer(
+                          duration: M3ETokens.springDuration,
+                          curve: Curves.easeOutCubic,
+                          height: 44,
+                          width: isSelected ? 54 : 44,
+                          decoration: BoxDecoration(
+                            color: pillColor,
+                            borderRadius: BorderRadius.circular(
+                              M3ETokens.chipPillRadius,
+                            ),
+                          ),
+                          alignment: Alignment.center,
+                          child: AnimatedScale(
+                            duration: M3ETokens.springDuration,
+                            curve: M3ETokens.springCurve,
+                            scale: isSelected ? 1.08 : 1.0,
+                            child: Icon(
+                              isSelected ? item.selectedIcon : item.icon,
+                              size: 23,
+                              color: isSelected ? activeFg : inactiveFg,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ),
+        ),
+      ),
+    );
+  }
 }

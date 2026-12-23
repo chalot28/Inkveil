@@ -6,8 +6,10 @@ import 'package:flutter_quill/flutter_quill.dart';
 import 'services/turso_service.dart';
 import 'services/cleanup_service.dart';
 import 'services/auth_service.dart';
+import 'services/screen_security_service.dart';
 import 'screens/main_navigation_screen.dart';
 import 'providers/theme_provider.dart';
+import 'widgets/privacy_shield_overlay.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -37,6 +39,9 @@ Future<void> main() async {
 
   // Auto-cleanup old deleted notes (runs in background)
   CleanupService().cleanupOnAppStart();
+
+  // Apply persisted global screenshot protection preference
+  await ScreenSecurityService().initialize();
 
   runApp(const MyApp());
 }
@@ -81,6 +86,9 @@ class _MyAppState extends State<MyApp> {
       themeMode: _themeProvider.themeMode,
       theme: _themeProvider.buildTheme(Brightness.light),
       darkTheme: _themeProvider.buildTheme(Brightness.dark),
+      builder: (context, child) => PrivacyShieldOverlay(
+        child: child ?? const SizedBox.shrink(),
+      ),
       home: MainNavigationScreen(themeProvider: _themeProvider),
     );
   }

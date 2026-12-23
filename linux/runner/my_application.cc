@@ -10,9 +10,59 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* screen_security_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static void send_window_active(MyApplication* self, gboolean is_active) {
+  if (!self->screen_security_channel) return;
+  g_autoptr(FlValue) active_val = fl_value_new_bool(is_active);
+  fl_method_channel_invoke_method(self->screen_security_channel,
+                                  "windowActiveChanged", active_val, nullptr,
+                                  nullptr, nullptr);
+}
+
+// Notifies Flutter immediately whenever the GTK window loses/regains active
+// focus (Alt+Tab, region-select screenshot overlay, Activities, etc.)
+static void on_window_is_active_changed(GtkWindow* window,
+                                        GParamSpec* pspec,
+                                        MyApplication* self) {
+  send_window_active(self, gtk_window_is_active(window));
+}
+
+// Also catches compositor grabs such as the Alt+Space window menu popup,
+// where GtkWindow::is-active can stay TRUE while input focus leaves the view.
+static gboolean on_view_focus_out(GtkWidget* widget,
+                                  GdkEventFocus* event,
+                                  MyApplication* self) {
+  send_window_active(self, FALSE);
+  return FALSE;
+}
+
+static gboolean on_view_focus_in(GtkWidget* widget,
+                                 GdkEventFocus* event,
+                                 MyApplication* self) {
+  GtkWindow* window = GTK_WINDOW(gtk_widget_get_toplevel(widget));
+  if (gtk_window_is_active(window)) {
+    send_window_active(self, TRUE);
+  }
+  return FALSE;
+}
+
+static void on_screen_security_method_call(FlMethodChannel* channel,
+                                           FlMethodCall* method_call,
+                                           gpointer user_data) {
+  const gchar* method = fl_method_call_get_name(method_call);
+  if (g_strcmp0(method, "setProtected") == 0) {
+    // Linux X11/Wayland does not expose a hard OS screenshot-block API.
+    // Focus-based blur is always pushed via `windowActiveChanged`.
+    g_autoptr(FlValue) result = fl_value_new_bool(FALSE);
+    fl_method_call_respond_success(method_call, result, nullptr);
+    return;
+  }
+  fl_method_call_respond_not_implemented(method_call, nullptr);
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -75,6 +125,20 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  self->screen_security_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "inkveil/screen_security", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(self->screen_security_channel,
+                                            on_screen_security_method_call,
+                                            self, nullptr);
+  g_signal_connect(window, "notify::is-active",
+                   G_CALLBACK(on_window_is_active_changed), self);
+  g_signal_connect(GTK_WIDGET(view), "focus-out-event",
+                   G_CALLBACK(on_view_focus_out), self);
+  g_signal_connect(GTK_WIDGET(view), "focus-in-event",
+                   G_CALLBACK(on_view_focus_in), self);
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -120,6 +184,7 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  g_clear_object(&self->screen_security_channel);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

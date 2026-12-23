@@ -1,9 +1,11 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/user.dart';
 import '../providers/theme_provider.dart';
 import '../services/ai_service.dart';
 import '../services/auth_service.dart';
+import '../services/screen_security_service.dart';
 import '../services/sync_service.dart';
 import '../services/worker_api_client.dart';
 import '../theme/m3e_tokens.dart';
@@ -619,6 +621,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
               context,
               MaterialPageRoute(builder: (_) => const ArchiveScreen()),
             ),
+          ),
+          Divider(
+            height: 1,
+            indent: 54,
+            endIndent: 18,
+            color: cs.outlineVariant.withValues(alpha: 0.4),
+          ),
+          ValueListenableBuilder<bool>(
+            valueListenable: ScreenSecurityService().blockAll,
+            builder: (context, blockAll, _) {
+              return SwitchListTile(
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+                secondary: Icon(
+                  blockAll
+                      ? Icons.no_photography_rounded
+                      : Icons.no_photography_outlined,
+                  color: blockAll ? cs.primary : cs.onSurfaceVariant,
+                ),
+                title: const Text('Chặn chụp màn hình toàn app'),
+                subtitle: Text(
+                  Platform.isLinux
+                      ? 'Tự làm mờ khi rời cửa sổ (Linux không hỗ trợ chặn cứng)'
+                      : 'Ngăn chụp & quay màn hình trên toàn bộ ứng dụng',
+                ),
+                value: blockAll,
+                onChanged: (value) async {
+                  await ScreenSecurityService().setBlockAll(value);
+                  if (context.mounted) {
+                    AppSnackBar.success(
+                      context,
+                      value
+                          ? 'Đã bật chặn chụp màn hình toàn app'
+                          : 'Đã tắt chặn chụp màn hình toàn app',
+                    );
+                  }
+                },
+              );
+            },
           ),
           Divider(
             height: 1,

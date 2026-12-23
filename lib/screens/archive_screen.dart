@@ -1,17 +1,18 @@
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 import '../models/note.dart';
 import '../services/sync_service.dart';
 import '../services/vault_service.dart';
 import '../services/biometric_service.dart';
+import '../services/vault_pin_service.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/vault_item_card.dart';
 import '../widgets/vault_item_dialog.dart';
+import '../widgets/vault_pin_dialog.dart';
 import '../widgets/add_vault_item_dialog.dart';
-import 'package:screen_protector/screen_protector.dart';
+import '../services/screen_security_service.dart';
+import '../theme/m3e_tokens.dart';
 import '../services/auth_service.dart';
-import 'dart:io';
 
 class ArchiveScreen extends StatefulWidget {
   const ArchiveScreen({super.key});
@@ -24,6 +25,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   final SyncService _syncService = SyncService();
   final VaultService _vaultService = VaultService();
   final BiometricService _biometricService = BiometricService();
+  final VaultPinService _vaultPinService = VaultPinService();
   final PageController _pageController = PageController();
   final AuthService _authService = AuthService();
   
@@ -36,6 +38,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   bool _isUnlocking = false;
   List<Map<String, dynamic>> _vaultItems = [];
   bool _canUseBiometric = false;
+  bool _hasVaultPin = false;
 
   @override
   void initState() {
@@ -52,8 +55,13 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
 
   Future<void> _checkBiometric() async {
     final canAuth = await _biometricService.canAuthenticate();
-    print('🔐 Biometric available: $canAuth');
-    setState(() => _canUseBiometric = canAuth);
+    final hasPin = await _vaultPinService.hasPin();
+    print('🔐 Biometric available: $canAuth, hasVaultPin: $hasPin');
+    if (!mounted) return;
+    setState(() {
+      _canUseBiometric = canAuth;
+      _hasVaultPin = hasPin;
+    });
   }
 
   Future<void> _loadDeletedNotes() async {
@@ -168,128 +176,79 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
     return Scaffold(
+      backgroundColor: cs.surface,
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('Lưu Trữ'),
-            Text(
-              'Trang ${_currentPage + 1}/2',
-              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.normal),
-            ),
-          ],
+        backgroundColor: cs.surface,
+        scrolledUnderElevation: 0,
+        title: Text(
+          _currentPage == 0 ? 'Vault' : 'Thùng rác',
+          style: theme.textTheme.headlineSmall,
         ),
         actions: [
           if (_currentPage == 1 && _deletedNotes.isNotEmpty)
-            IconButton(
-              icon: const Icon(Icons.delete_sweep, color: Colors.red),
-              onPressed: _deleteAllNotes,
-              tooltip: 'Xóa tất cả',
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: IconButton.filledTonal(
+                icon: const Icon(Icons.delete_sweep_rounded, size: 20),
+                color: cs.error,
+                style: IconButton.styleFrom(
+                  backgroundColor: cs.errorContainer.withValues(alpha: 0.7),
+                ),
+                onPressed: _deleteAllNotes,
+                tooltip: 'Xóa tất cả',
+              ),
             ),
         ],
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
       ),
       body: Column(
         children: [
-          // Page indicator dots with navigation arrows
+          // M3E Segmented Pill Switcher
           Padding(
-            padding: const EdgeInsets.all(8.0),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                // Left arrow
-                IconButton(
-                  icon: const Icon(Icons.arrow_back_ios),
-                  onPressed: _currentPage > 0 ? () => _goToPage(0) : null,
-                  tooltip: 'Trang trước',
-                ),
-                const SizedBox(width: 8),
-                // Page dots
-                ...List.generate(
-                  2,
-                  (index) => GestureDetector(
-                    onTap: () => _goToPage(index),
-                    child: Container(
-                      margin: const EdgeInsets.symmetric(horizontal: 4),
-                      width: 10,
-                      height: 10,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: _currentPage == index
-                            ? Theme.of(context).primaryColor
-                            : Colors.grey[400],
-                      ),
-                    ),
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+            child: Container(
+              height: 46,
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? cs.surfaceContainerHigh
+                    : cs.surfaceContainerHighest.withValues(alpha: 0.65),
+                borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+              ),
+              child: Row(
+                children: [
+                  _buildSegmentTab(
+                    index: 0,
+                    label: 'Vault',
+                    icon: _isVaultUnlocked
+                        ? Icons.shield_rounded
+                        : Icons.shield_outlined,
                   ),
-                ),
-                const SizedBox(width: 8),
-                // Right arrow
-                IconButton(
-                  icon: const Icon(Icons.arrow_forward_ios),
-                  onPressed: _currentPage < 1 ? () => _goToPage(1) : null,
-                  tooltip: 'Trang sau',
-                ),
-              ],
+                  _buildSegmentTab(
+                    index: 1,
+                    label: _deletedNotes.isEmpty
+                        ? 'Thùng rác'
+                        : 'Thùng rác (${_deletedNotes.length})',
+                    icon: Icons.delete_outline_rounded,
+                  ),
+                ],
+              ),
             ),
           ),
-          // PageView with mouse drag support
           Expanded(
-            child: Stack(
+            child: PageView(
+              controller: _pageController,
+              onPageChanged: (index) {
+                setState(() => _currentPage = index);
+              },
+              physics: const AlwaysScrollableScrollPhysics(),
               children: [
-                PageView(
-                  controller: _pageController,
-                  onPageChanged: (index) {
-                    setState(() => _currentPage = index);
-                  },
-                  // Enable physics for better mouse scrolling
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  children: [
-                    _buildPlaceholderPage(),
-                    _buildTrashPage(),
-                  ],
-                ),
-                // Navigation hint overlays
-                if (_currentPage == 0)
-                  Positioned(
-                    right: 16,
-                    top: 0,
-                    bottom: 0,
-                    child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.3),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: const Icon(
-                          Icons.arrow_forward,
-                          color: Colors.white,
-                          size: 32,
-                        ),
-                      ),
-                    ),
-                  ),
-                if (_currentPage == 1)
-                  Positioned(
-                    left: 16,
-                    top: 0,
-                    bottom: 0,
-                    child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.3),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: const Icon(
-                          Icons.arrow_back,
-                          color: Colors.white,
-                          size: 32,
-                        ),
-                      ),
-                    ),
-                  ),
+                _buildPlaceholderPage(),
+                _buildTrashPage(),
               ],
             ),
           ),
@@ -298,14 +257,113 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
     );
   }
 
+  Widget _buildSegmentTab({
+    required int index,
+    required String label,
+    required IconData icon,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final isSelected = _currentPage == index;
+    final fgColor = isSelected ? cs.primary : cs.onSurfaceVariant;
+
+    return Expanded(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _goToPage(index),
+        child: AnimatedContainer(
+          duration: M3ETokens.springDuration,
+          curve: Curves.easeOutCubic,
+          decoration: BoxDecoration(
+            color: isSelected
+                ? (isDark ? cs.surfaceContainerLowest : Colors.white)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+            boxShadow: isSelected
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: isDark ? 0.25 : 0.06),
+                      blurRadius: 8,
+                      offset: const Offset(0, 2),
+                    ),
+                  ]
+                : null,
+          ),
+          alignment: Alignment.center,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 17, color: fgColor),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                    color: fgColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _completeUnlock({String message = 'Đã mở khóa Vault'}) async {
+    _vaultService.setEncryptionKey('vault_key_${DateTime.now().millisecondsSinceEpoch}');
+    await _loadVaultItems();
+    if (!mounted) return;
+    setState(() {
+      _isVaultUnlocked = true;
+      _isUnlocking = false;
+    });
+    AppSnackBar.success(context, message);
+    await ScreenSecurityService().setVaultActive(true);
+  }
+
+  Future<void> _unlockWithPinFallback() async {
+    final hasPin = await _vaultPinService.hasPin();
+    if (!mounted) return;
+    setState(() => _isUnlocking = false);
+
+    if (hasPin) {
+      final ok = await VaultPinDialog.showVerify(
+        context,
+        pinService: _vaultPinService,
+      );
+      if (ok && mounted) {
+        await _completeUnlock();
+      }
+    } else {
+      final created = await VaultPinDialog.showCreate(
+        context,
+        pinService: _vaultPinService,
+      );
+      if (created && mounted) {
+        setState(() => _hasVaultPin = true);
+        await _completeUnlock(message: 'Đã tạo mã PIN & mở khóa Vault');
+      }
+    }
+  }
+
   Future<void> _unlockVault() async {
     if (_isUnlocking) return;
-    
+
     print('🔓 Attempting to unlock vault. Biometric available: $_canUseBiometric');
     setState(() => _isUnlocking = true);
 
     try {
-      // Always try to authenticate - the service will return appropriate result
+      if (!_canUseBiometric) {
+        await _unlockWithPinFallback();
+        return;
+      }
+
       print('🔐 Requesting biometric authentication...');
       final authResult = await _biometricService.authenticate(
         reason: 'Xác thực để mở Vault',
@@ -313,50 +371,22 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
       print('🔐 Authentication result: $authResult');
 
       if (authResult == AuthResult.success) {
-        // User authenticated successfully
         print('✅ Authenticated, loading vault items...');
-        _vaultService.setEncryptionKey('vault_key_${DateTime.now().millisecondsSinceEpoch}');
-        
-        await _loadVaultItems();
-        
-        setState(() {
-          _isVaultUnlocked = true;
-          _isUnlocking = false;
-        });
-        
-        if (mounted) {
-          AppSnackBar.success(context, 'Đã mở khóa Vault');
-        }
-        
-        // Enable screenshot protection
-        await ScreenProtector.protectDataLeakageOn();
+        await _completeUnlock();
       } else if (authResult == AuthResult.noCredentials) {
-        // Device has no lock screen - allow access with warning
-        print('⚠️  No security credentials, allowing access without authentication');
-        _vaultService.setEncryptionKey('vault_key_${DateTime.now().millisecondsSinceEpoch}');
-        
-        await _loadVaultItems();
-        
-        setState(() {
-          _isVaultUnlocked = true;
-          _isUnlocking = false;
-        });
-        
-        if (mounted) {
-          AppSnackBar.warning(context, 'Thiết bị không có khóa bảo mật - Vault mở không cần xác thực');
-        }
+        print('⚠️ No security credentials — falling back to Vault PIN');
+        await _unlockWithPinFallback();
       } else {
-        // User cancelled or failed authentication
         print('❌ Authentication failed');
-        setState(() => _isUnlocking = false);
         if (mounted) {
+          setState(() => _isUnlocking = false);
           AppSnackBar.error(context, 'Xác thực thất bại');
         }
       }
     } catch (e) {
       print('❌ Error unlocking vault: $e');
-      setState(() => _isUnlocking = false);
       if (mounted) {
+        setState(() => _isUnlocking = false);
         AppSnackBar.error(context, 'Lỗi: $e');
       }
     }
@@ -380,8 +410,8 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
       _vaultItems = [];
     });
     
-    // Disable screenshot protection
-    ScreenProtector.protectDataLeakageOff();
+    // Only releases Vault's hold; global setting in Settings stays respected
+    ScreenSecurityService().setVaultActive(false);
   }
 
   Future<void> _showAddItemDialog() async {
@@ -414,167 +444,253 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
 
   Widget _buildVaultLocked() {
     final theme = Theme.of(context);
-    
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
     return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(
-            Icons.shield_outlined,
-            size: 96,
-            color: theme.colorScheme.primary,
-          ),
-          const SizedBox(height: 24),
-          Text(
-            'Vault Bảo Mật',
-            style: theme.textTheme.headlineMedium?.copyWith(
-              fontWeight: FontWeight.bold,
-              color: theme.colorScheme.onSurface,
-            ),
-          ),
-
-          const SizedBox(height: 32),
-          FilledButton.icon(
-            onPressed: _isUnlocking ? null : _unlockVault,
-            icon: _isUnlocking
-                ? SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: theme.colorScheme.onPrimary,
-                    ),
-                  )
-                : Icon(_canUseBiometric ? Icons.fingerprint : Icons.lock_open),
-            label: Text(
-              _isUnlocking 
-                  ? 'Đang xác thực...' 
-                  : (_canUseBiometric 
-                      ? 'Mở khóa với Sinh trắc học' 
-                      : 'Mở Vault (Không có bảo mật)')
-            ),
-            style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-            ),
-          ),
-          if (!_canUseBiometric) ...[
-            const SizedBox(height: 16),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
             Container(
-              margin: const EdgeInsets.symmetric(horizontal: 48),
-              padding: const EdgeInsets.all(12),
+              width: 100,
+              height: 100,
               decoration: BoxDecoration(
-                color: theme.colorScheme.errorContainer,
-                borderRadius: BorderRadius.circular(8),
+                color: cs.primaryContainer.withValues(alpha: isDark ? 0.55 : 0.72),
+                borderRadius: BorderRadius.circular(32),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.warning_amber_rounded,
-                    color: theme.colorScheme.error,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      'Thiết bị không có khóa bảo mật.\nHãy cài đặt PIN/vân tay để bảo vệ vault.',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onErrorContainer,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                ],
+              alignment: Alignment.center,
+              child: Icon(
+                Icons.shield_outlined,
+                size: 48,
+                color: cs.onPrimaryContainer,
               ),
             ),
+            const SizedBox(height: 20),
+            Text(
+              'Vault Bảo Mật',
+              style: theme.textTheme.headlineSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: cs.onSurface,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Mã hóa Zero-Knowledge • Cô lập hoàn toàn khỏi AI',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 28),
+            FilledButton.icon(
+              onPressed: _isUnlocking ? null : _unlockVault,
+              icon: _isUnlocking
+                  ? SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: cs.onPrimary,
+                      ),
+                    )
+                  : Icon(
+                      _canUseBiometric
+                          ? Icons.fingerprint_rounded
+                          : (_hasVaultPin
+                              ? Icons.pin_rounded
+                              : Icons.lock_outline_rounded),
+                    ),
+              label: Text(
+                _isUnlocking
+                    ? 'Đang xác thực...'
+                    : (_canUseBiometric
+                        ? 'Mở khóa bằng sinh trắc học'
+                        : (_hasVaultPin
+                            ? 'Mở khóa bằng mã PIN'
+                            : 'Tạo mã PIN & mở Vault')),
+              ),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 50),
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                shape: const StadiumBorder(),
+              ),
+            ),
+            if (!_canUseBiometric && !_hasVaultPin) ...[
+              const SizedBox(height: 18),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.pin_outlined,
+                      color: cs.primary,
+                      size: 19,
+                    ),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Text(
+                        'Thiết bị chưa hỗ trợ sinh trắc học. Bạn có thể tạo mã PIN riêng để bảo vệ Vault.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ],
-
-        ],
+        ),
       ),
     );
   }
 
-
-
   Widget _buildVaultGrid() {
     final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final screenWidth = MediaQuery.of(context).size.width;
-    
+
     // Responsive column count
     int columnCount;
     if (screenWidth < 600) {
-      columnCount = 3; // Mobile: 3 columns
+      columnCount = 3;
     } else if (screenWidth < 900) {
-      columnCount = 6; // Tablet: 6 columns
+      columnCount = 6;
     } else if (screenWidth < 1200) {
-      columnCount = 8; // Small desktop: 8 columns
+      columnCount = 8;
     } else {
-      columnCount = 12; // Large desktop: 12 columns
+      columnCount = 12;
     }
 
     return Column(
       children: [
-        // Header bar
+        // Floating M3E status card
         Container(
-          padding: const EdgeInsets.all(16),
+          margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
           decoration: BoxDecoration(
-            color: theme.colorScheme.surfaceVariant,
-            border: Border(
-              bottom: BorderSide(color: theme.colorScheme.outline.withOpacity(0.2)),
+            color: cs.primaryContainer.withValues(alpha: isDark ? 0.35 : 0.45),
+            borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
+            border: Border.all(
+              color: cs.primary.withValues(alpha: 0.18),
+              width: 0.8,
             ),
           ),
           child: Row(
             children: [
-              Icon(Icons.shield, color: theme.colorScheme.primary),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  'Vault Mở - ${_vaultItems.length} mục',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.bold,
-                  ),
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: cs.primary.withValues(alpha: isDark ? 0.24 : 0.14),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  Icons.shield_rounded,
+                  size: 20,
+                  color: cs.primary,
                 ),
               ),
-              IconButton(
-                icon: Icon(Icons.add_circle_outline, color: theme.colorScheme.primary),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Vault đang mở',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    Text(
+                      '${_vaultItems.length} mục đã mã hóa',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton.filledTonal(
+                icon: const Icon(Icons.add_rounded, size: 20),
+                color: cs.onPrimaryContainer,
+                style: IconButton.styleFrom(
+                  backgroundColor: cs.primary.withValues(alpha: isDark ? 0.24 : 0.14),
+                ),
                 onPressed: _showAddItemDialog,
                 tooltip: 'Thêm mục',
               ),
-              IconButton(
-                icon: Icon(Icons.lock_outline, color: theme.colorScheme.error),
+              const SizedBox(width: 4),
+              IconButton.filledTonal(
+                icon: const Icon(Icons.lock_rounded, size: 18),
+                color: cs.error,
+                style: IconButton.styleFrom(
+                  backgroundColor: cs.errorContainer.withValues(alpha: 0.65),
+                ),
                 onPressed: _lockVault,
                 tooltip: 'Khóa Vault',
               ),
             ],
           ),
         ),
-        // Responsive grid
+        // Responsive grid or M3E empty state
         Expanded(
           child: _vaultItems.isEmpty
               ? Center(
                   child: Padding(
-                    padding: const EdgeInsets.all(24),
+                    padding: const EdgeInsets.all(28),
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Icon(
-                          Icons.key_off,
-                          size: 64,
-                          color: theme.colorScheme.onSurfaceVariant.withOpacity(0.5),
+                        Container(
+                          width: 88,
+                          height: 88,
+                          decoration: BoxDecoration(
+                            color: cs.surfaceContainerHigh,
+                            borderRadius: BorderRadius.circular(28),
+                          ),
+                          alignment: Alignment.center,
+                          child: Icon(
+                            Icons.key_off_rounded,
+                            size: 40,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                          ),
                         ),
-                        const SizedBox(height: 16),
+                        const SizedBox(height: 18),
                         Text(
                           'Vault trống',
                           style: theme.textTheme.titleLarge?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onSurface,
                           ),
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 6),
                         Text(
-                          'Nhấn + để thêm mục đầu tiên',
+                          'Lưu mật khẩu, khóa và ghi chú mật an toàn tại đây',
                           textAlign: TextAlign.center,
                           style: theme.textTheme.bodyMedium?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 22),
+                        FilledButton.tonalIcon(
+                          onPressed: _showAddItemDialog,
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                          label: const Text('Thêm mục đầu tiên'),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 44),
+                            padding: const EdgeInsets.symmetric(horizontal: 20),
+                            shape: const StadiumBorder(),
                           ),
                         ),
                       ],
@@ -582,17 +698,16 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                   ),
                 )
               : GridView.builder(
-                  padding: const EdgeInsets.all(12),
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                   gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: columnCount, // Responsive columns
+                    crossAxisCount: columnCount,
                     childAspectRatio: 1,
-                    crossAxisSpacing: 8,
-                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 10,
+                    mainAxisSpacing: 10,
                   ),
                   itemCount: _vaultItems.length + 1,
                   itemBuilder: (context, index) {
                     if (index == _vaultItems.length) {
-                      // Add new button
                       return EmptyVaultCard(onTap: _showAddItemDialog);
                     }
                     final item = _vaultItems[index];
@@ -609,6 +724,9 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   }
 
   Widget _buildTrashPage() {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+
     if (_isLoading) {
       return const Center(
         child: M3ELoadingIndicator(size: 46, contained: true),
@@ -617,29 +735,43 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
 
     if (_deletedNotes.isEmpty) {
       return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              Icons.delete_outline,
-              size: 64,
-              color: Colors.grey[400],
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'Thùng rác trống',
-              style: TextStyle(
-                fontSize: 18,
-                color: Colors.grey[600],
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(
+                width: 88,
+                height: 88,
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(28),
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  Icons.delete_outline_rounded,
+                  size: 40,
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                ),
               ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Các ghi chú đã xóa sẽ tự động bị xóa vĩnh viễn sau 15 ngày',
-              style: TextStyle(color: Colors.grey[500]),
-              textAlign: TextAlign.center,
-            ),
-          ],
+              const SizedBox(height: 18),
+              Text(
+                'Thùng rác trống',
+                style: theme.textTheme.titleLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Ghi chú đã xóa sẽ tự động dọn vĩnh viễn sau 15 ngày',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -647,7 +779,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
     return RefreshIndicator(
       onRefresh: _loadDeletedNotes,
       child: ListView.builder(
-        padding: const EdgeInsets.all(8),
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         itemCount: _deletedNotes.length,
         itemBuilder: (context, index) {
           final note = _deletedNotes[index];
@@ -658,59 +790,77 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   }
 
   Widget _buildTrashCard(Note note) {
-    final dateFormat = DateFormat('dd/MM/yyyy HH:mm');
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
     final daysInTrash = note.deletedAt != null
         ? DateTime.now().difference(note.deletedAt!).inDays
         : 0;
     final daysRemaining = 15 - daysInTrash;
+    final isUrgent = daysRemaining < 5;
 
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
-      child: ListTile(
-        title: Text(
-          note.title.isEmpty ? 'Không có tiêu đề' : note.title,
-          style: const TextStyle(fontWeight: FontWeight.bold),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(16, 12, 10, 12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
+        border: Border.all(
+          color: cs.outlineVariant.withValues(alpha: 0.35),
+          width: 0.8,
         ),
-        subtitle: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (note.deletedAt != null) ...[
-              const SizedBox(height: 4),
-              Text(
-                'Đã xóa: ${_getDeletedDaysText(note.deletedAt!)}',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: daysRemaining < 5 ? Colors.red[700] : Colors.grey[600],
-                ),
-              ),
-              if (daysRemaining > 0)
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
                 Text(
-                  'Tự động xóa sau $daysRemaining ngày',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: daysRemaining < 5 ? Colors.red[500] : Colors.grey[500],
+                  note.title.isEmpty ? 'Không có tiêu đề' : note.title,
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurface,
                   ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
-            ],
-          ],
-        ),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              icon: const Icon(Icons.restore, color: Colors.blue),
-              onPressed: () => _restoreNote(note),
-              tooltip: 'Khôi phục',
+                if (note.deletedAt != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Đã xóa: ${_getDeletedDaysText(note.deletedAt!)}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: isUrgent ? cs.error : cs.onSurfaceVariant,
+                    ),
+                  ),
+                  if (daysRemaining > 0)
+                    Text(
+                      'Tự động xóa sau $daysRemaining ngày',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: isUrgent
+                            ? cs.error
+                            : cs.onSurfaceVariant.withValues(alpha: 0.8),
+                      ),
+                    ),
+                ],
+              ],
             ),
-            IconButton(
-              icon: const Icon(Icons.delete_forever, color: Colors.red),
-              onPressed: () => _permanentDeleteNote(note),
-              tooltip: 'Xóa vĩnh viễn',
+          ),
+          IconButton.filledTonal(
+            icon: const Icon(Icons.restore_rounded, size: 19),
+            onPressed: () => _restoreNote(note),
+            tooltip: 'Khôi phục',
+          ),
+          const SizedBox(width: 4),
+          IconButton.filledTonal(
+            icon: const Icon(Icons.delete_forever_rounded, size: 19),
+            color: cs.error,
+            style: IconButton.styleFrom(
+              backgroundColor: cs.errorContainer.withValues(alpha: 0.65),
             ),
-          ],
-        ),
+            onPressed: () => _permanentDeleteNote(note),
+            tooltip: 'Xóa vĩnh viễn',
+          ),
+        ],
       ),
     );
   }
@@ -718,8 +868,8 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   @override
   void dispose() {
     _authService.removeListener(_handleAuthChange);
-    // Ensure screenshot protection is cleared when leaving the screen
-    ScreenProtector.protectDataLeakageOff();
+    // Release Vault's screenshot-protection hold when leaving the screen
+    ScreenSecurityService().setVaultActive(false);
     _pageController.dispose();
     super.dispose();
   }

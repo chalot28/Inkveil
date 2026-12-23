@@ -27,6 +27,44 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  // Native screenshot/capture blocking channel (Windows 10 2004+ / Win 11).
+  screen_security_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "inkveil/screen_security",
+          &flutter::StandardMethodCodec::GetInstance());
+  screen_security_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "setProtected") {
+          bool enabled = false;
+          if (const auto* args =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it = args->find(flutter::EncodableValue("enabled"));
+            if (it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it->second)) {
+                enabled = *b;
+              }
+            }
+          }
+          HWND hwnd = GetHandle();
+          BOOL ok = FALSE;
+          if (hwnd) {
+            constexpr DWORD kExcludeFromCapture = 0x00000011;
+            ok = SetWindowDisplayAffinity(
+                hwnd, enabled ? kExcludeFromCapture : WDA_NONE);
+            if (!ok && enabled) {
+              // Fallback for older Windows 10 builds without 0x11.
+              ok = SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+            }
+          }
+          result->Success(flutter::EncodableValue(ok != FALSE));
+        } else {
+          result->NotImplemented();
+        }
+      });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,6 +78,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  screen_security_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

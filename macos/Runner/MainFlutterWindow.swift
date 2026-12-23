@@ -10,6 +10,23 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
+    let screenSecurityChannel = FlutterMethodChannel(
+      name: "inkveil/screen_security",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    screenSecurityChannel.setMethodCallHandler { [weak self] call, result in
+      if call.method == "setProtected" {
+        let args = call.arguments as? [String: Any]
+        let enabled = args?["enabled"] as? Bool ?? false
+        DispatchQueue.main.async {
+          self?.sharingType = enabled ? .none : .readOnly
+          result(true)
+        }
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
     super.awakeFromNib()
   }
 }
