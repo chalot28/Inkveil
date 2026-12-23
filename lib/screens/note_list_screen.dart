@@ -402,7 +402,19 @@ class _NoteListScreenState extends State<NoteListScreen> {
         child: isDesktop
             ? Row(
                 children: [
-                  SizedBox(width: 340, child: feedColumn),
+                  SizedBox(
+                    width: 340,
+                    child: Stack(
+                      children: [
+                        feedColumn,
+                        Positioned(
+                          right: 16,
+                          bottom: 16,
+                          child: _buildSpeedDialFab(colorScheme),
+                        ),
+                      ],
+                    ),
+                  ),
                   VerticalDivider(width: 1, thickness: 1, color: colorScheme.outlineVariant.withValues(alpha: 0.25)),
                   Expanded(
                     child: _desktopSelectedNote == null
@@ -423,7 +435,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
               )
             : feedColumn,
       ),
-      floatingActionButton: _buildSpeedDialFab(colorScheme),
+      floatingActionButton: isDesktop ? null : _buildSpeedDialFab(colorScheme),
     );
   }
 

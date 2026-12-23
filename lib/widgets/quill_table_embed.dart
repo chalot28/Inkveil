@@ -713,71 +713,86 @@ class _InteractiveTableWidgetState extends State<_InteractiveTableWidget> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Table(
-                  defaultColumnWidth: const FixedColumnWidth(128),
-                  border: TableBorder.symmetric(
-                    inside: BorderSide(color: borderColor, width: 0.8),
-                  ),
-                  children: List.generate(_data.rowCount, (r) {
-                    final isHeader = r == 0;
-                    return TableRow(
-                      key: ValueKey('row_${widget.tableId}_$r'),
-                      decoration: isHeader
-                          ? BoxDecoration(
-                              color: cs.primaryContainer.withValues(alpha: 0.45),
-                            )
-                          : null,
-                      children: List.generate(_data.colCount, (c) {
-                        return TextField(
-                          key: ValueKey('cell_${widget.tableId}_${r}_$c'),
-                          controller: _controllers[r][c],
-                          focusNode: _focusNodes[r][c],
-                          readOnly: widget.readOnly,
-                          minLines: 1,
-                          maxLines: isHeader ? 2 : 5,
-                          textInputAction: TextInputAction.next,
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight:
-                                isHeader ? FontWeight.w600 : FontWeight.w400,
-                            color: isHeader
-                                ? cs.onPrimaryContainer
-                                : cs.onSurface,
-                          ),
-                          decoration: InputDecoration(
-                            border: InputBorder.none,
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 10,
-                            ),
-                            hintText: '...',
-                            hintStyle: TextStyle(
-                              color: cs.outline.withValues(alpha: 0.6),
-                            ),
-                          ),
-                          onChanged: (val) {
-                            _data = _data.copyWithCell(r, c, val);
-                            _isDirty = true;
-                            _scheduleFlush();
-                          },
-                          onSubmitted: (_) {
-                            if (c + 1 < _data.colCount) {
-                              _focusCell(r, c + 1);
-                            } else if (r + 1 < _data.rowCount) {
-                              _focusCell(r + 1, 0);
-                            } else {
-                              _flushToDocument();
-                              FocusScope.of(context).unfocus();
-                            }
-                          },
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  const double minColWidth = 128;
+                  final colCount = _data.colCount;
+                  final availableWidth = constraints.maxWidth.isFinite
+                      ? constraints.maxWidth
+                      : colCount * minColWidth;
+                  final colWidth =
+                      colCount > 0 && (colCount * minColWidth) < availableWidth
+                          ? availableWidth / colCount
+                          : minColWidth;
+
+                  return SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Table(
+                      defaultColumnWidth: FixedColumnWidth(colWidth),
+                      border: TableBorder.symmetric(
+                        inside: BorderSide(color: borderColor, width: 0.8),
+                      ),
+                      children: List.generate(_data.rowCount, (r) {
+                        final isHeader = r == 0;
+                        return TableRow(
+                          key: ValueKey('row_${widget.tableId}_$r'),
+                          decoration: isHeader
+                              ? BoxDecoration(
+                                  color: cs.primaryContainer
+                                      .withValues(alpha: 0.45),
+                                )
+                              : null,
+                          children: List.generate(_data.colCount, (c) {
+                            return TextField(
+                              key: ValueKey('cell_${widget.tableId}_${r}_$c'),
+                              controller: _controllers[r][c],
+                              focusNode: _focusNodes[r][c],
+                              readOnly: widget.readOnly,
+                              minLines: 1,
+                              maxLines: isHeader ? 2 : 5,
+                              textInputAction: TextInputAction.next,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight:
+                                    isHeader ? FontWeight.w600 : FontWeight.w400,
+                                color: isHeader
+                                    ? cs.onPrimaryContainer
+                                    : cs.onSurface,
+                              ),
+                              decoration: InputDecoration(
+                                border: InputBorder.none,
+                                isDense: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 10,
+                                ),
+                                hintText: '...',
+                                hintStyle: TextStyle(
+                                  color: cs.outline.withValues(alpha: 0.6),
+                                ),
+                              ),
+                              onChanged: (val) {
+                                _data = _data.copyWithCell(r, c, val);
+                                _isDirty = true;
+                                _scheduleFlush();
+                              },
+                              onSubmitted: (_) {
+                                if (c + 1 < _data.colCount) {
+                                  _focusCell(r, c + 1);
+                                } else if (r + 1 < _data.rowCount) {
+                                  _focusCell(r + 1, 0);
+                                } else {
+                                  _flushToDocument();
+                                  FocusScope.of(context).unfocus();
+                                }
+                              },
+                            );
+                          }),
                         );
                       }),
-                    );
-                  }),
-                ),
+                    ),
+                  );
+                },
               ),
               if (!widget.readOnly)
                 Container(
