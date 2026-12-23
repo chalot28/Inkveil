@@ -3,7 +3,7 @@
     "short_name": "note_app",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0D0F14",
+    "background_color": "#0D0D14",
     "theme_color": "#6366F1",
     "description": "A new Flutter project.",
     "orientation": "portrait-primary",
