@@ -1,10 +1,11 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../models/vault_item.dart';
 import '../services/clipboard_guard.dart';
 import '../services/vault_service.dart';
 import '../widgets/app_snackbar.dart';
 import 'add_vault_item_dialog.dart';
+import 'privacy_shield_overlay.dart';
 
 /// Dialog for viewing vault item details (decrypted)
 class VaultItemDialog extends StatefulWidget {
@@ -27,12 +28,45 @@ class _VaultItemDialogState extends State<VaultItemDialog> {
   VaultItem? _item;
   bool _isLoading = true;
   bool _passwordVisible = false;
+  bool _notesVisible = false;
+  Timer? _autoHideTimer;
   final ClipboardGuard _clipboardGuard = ClipboardGuard();
+  static const Duration _autoHideDuration = Duration(seconds: 8);
 
   @override
   void initState() {
     super.initState();
+    PrivacyShieldOverlay.isObscured.addListener(_handleObscured);
     _loadItem();
+  }
+
+  @override
+  void dispose() {
+    _autoHideTimer?.cancel();
+    PrivacyShieldOverlay.isObscured.removeListener(_handleObscured);
+    super.dispose();
+  }
+
+  void _handleObscured() {
+    if (PrivacyShieldOverlay.isObscured.value &&
+        (_passwordVisible || _notesVisible)) {
+      _hideSecrets();
+    }
+  }
+
+  void _hideSecrets() {
+    _autoHideTimer?.cancel();
+    _autoHideTimer = null;
+    if (!mounted) return;
+    setState(() {
+      _passwordVisible = false;
+      _notesVisible = false;
+    });
+  }
+
+  void _scheduleAutoHide() {
+    _autoHideTimer?.cancel();
+    _autoHideTimer = Timer(_autoHideDuration, _hideSecrets);
   }
 
   Future<void> _loadItem() async {
@@ -212,23 +246,52 @@ class _VaultItemDialogState extends State<VaultItemDialog> {
                       Icons.lock_outline,
                       () => _copyToClipboard(_item!.password, 'password'),
                       trailing: IconButton(
+                        tooltip: _passwordVisible
+                            ? 'Ẩn mật khẩu'
+                            : 'Hiện mật khẩu (tự ẩn sau 8s)',
                         icon: Icon(
                           _passwordVisible ? Icons.visibility_off : Icons.visibility,
                           color: theme.colorScheme.primary,
                         ),
-                        onPressed: () => setState(() => _passwordVisible = !_passwordVisible),
+                        onPressed: () {
+                          final next = !_passwordVisible;
+                          setState(() => _passwordVisible = next);
+                          if (next) {
+                            _scheduleAutoHide();
+                          } else if (!_notesVisible) {
+                            _autoHideTimer?.cancel();
+                          }
+                        },
                       ),
                     ),
                     const SizedBox(height: 16),
 
-                    // Notes
+                    // Notes (masked by default for zero-trust display)
                     if (_item!.notes.isNotEmpty) ...[
                       _buildField(
                         context,
-                        'Ghi chú',
-                        _item!.notes,
+                        'Ghi chú mật',
+                        _notesVisible ? _item!.notes : '••••••••',
                         Icons.notes_outlined,
                         null,
+                        trailing: IconButton(
+                          tooltip: _notesVisible
+                              ? 'Ẩn ghi chú'
+                              : 'Hiện ghi chú (tự ẩn sau 8s)',
+                          icon: Icon(
+                            _notesVisible ? Icons.visibility_off : Icons.visibility,
+                            color: theme.colorScheme.primary,
+                          ),
+                          onPressed: () {
+                            final next = !_notesVisible;
+                            setState(() => _notesVisible = next);
+                            if (next) {
+                              _scheduleAutoHide();
+                            } else if (!_passwordVisible) {
+                              _autoHideTimer?.cancel();
+                            }
+                          },
+                        ),
                       ),
                       const SizedBox(height: 16),
                     ],

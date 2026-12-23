@@ -50,6 +50,33 @@ static gboolean on_view_focus_in(GtkWidget* widget,
   return FALSE;
 }
 
+// Sends pointer inside/outside transitions (excluding internal child crossings)
+// so strict privacy mode on Linux can blur the moment the cursor moves off
+// the window toward a screenshot button, tray icon, or top bar.
+static gboolean on_view_leave_notify(GtkWidget* widget,
+                                     GdkEventCrossing* event,
+                                     MyApplication* self) {
+  if (event->detail == GDK_NOTIFY_INFERIOR) return FALSE;
+  if (!self->screen_security_channel) return FALSE;
+  g_autoptr(FlValue) inside_val = fl_value_new_bool(FALSE);
+  fl_method_channel_invoke_method(self->screen_security_channel,
+                                  "windowPointerChanged", inside_val, nullptr,
+                                  nullptr, nullptr);
+  return FALSE;
+}
+
+static gboolean on_view_enter_notify(GtkWidget* widget,
+                                     GdkEventCrossing* event,
+                                     MyApplication* self) {
+  if (event->detail == GDK_NOTIFY_INFERIOR) return FALSE;
+  if (!self->screen_security_channel) return FALSE;
+  g_autoptr(FlValue) inside_val = fl_value_new_bool(TRUE);
+  fl_method_channel_invoke_method(self->screen_security_channel,
+                                  "windowPointerChanged", inside_val, nullptr,
+                                  nullptr, nullptr);
+  return FALSE;
+}
+
 static void on_screen_security_method_call(FlMethodChannel* channel,
                                            FlMethodCall* method_call,
                                            gpointer user_data) {
@@ -138,6 +165,12 @@ static void my_application_activate(GApplication* application) {
                    G_CALLBACK(on_view_focus_out), self);
   g_signal_connect(GTK_WIDGET(view), "focus-in-event",
                    G_CALLBACK(on_view_focus_in), self);
+  gtk_widget_add_events(GTK_WIDGET(view),
+                        GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+  g_signal_connect(GTK_WIDGET(view), "leave-notify-event",
+                   G_CALLBACK(on_view_leave_notify), self);
+  g_signal_connect(GTK_WIDGET(view), "enter-notify-event",
+                   G_CALLBACK(on_view_enter_notify), self);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

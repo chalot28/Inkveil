@@ -30,6 +30,7 @@ class ScreenSecurityService {
   ScreenSecurityService._internal();
 
   final ValueNotifier<bool> blockAll = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> effectiveProtected = ValueNotifier<bool>(false);
   bool _vaultActive = false;
   bool _initialized = false;
   bool? _lastApplied;
@@ -69,6 +70,9 @@ class ScreenSecurityService {
 
   Future<void> _apply() async {
     final enabled = isEffectiveProtected;
+    if (effectiveProtected.value != enabled) {
+      effectiveProtected.value = enabled;
+    }
     if (_lastApplied == enabled) return;
     _lastApplied = enabled;
 

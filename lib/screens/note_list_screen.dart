@@ -508,7 +508,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.lock_outline, size: 20),
-                  title: Text('Mở Vault'),
+                  title: Text('Mở Veil Keep'),
                 ),
               ),
             ],
@@ -933,7 +933,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
           ),
           const SizedBox(height: 10),
           _buildMiniFab(
-            label: 'Vault Note (Ẩn AI)',
+            label: 'Veil Keep Note (Ẩn AI)',
             icon: Icons.shield,
             color: M3ETokens.vaultSafeEmerald,
             onTap: () {

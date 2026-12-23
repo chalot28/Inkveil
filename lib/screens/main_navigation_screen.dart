@@ -87,7 +87,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               const NavigationRailDestination(
                 icon: Icon(Icons.shield_outlined),
                 selectedIcon: Icon(Icons.shield, color: M3ETokens.vaultSafeEmerald),
-                label: Text('Vault & Lưu trữ'),
+                label: Text('Veil Keep'),
               ),
               const NavigationRailDestination(
                 icon: Icon(Icons.settings_outlined),
@@ -123,7 +123,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       const _NavItemData(
         icon: Icons.shield_outlined,
         selectedIcon: Icons.shield_rounded,
-        label: 'Vault',
+        label: 'Veil Keep',
       ),
       const _NavItemData(
         icon: Icons.settings_outlined,

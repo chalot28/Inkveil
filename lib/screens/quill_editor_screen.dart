@@ -712,7 +712,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
   Future<void> _runInlineAiAction(String actionLabel, String instruction) async {
     if (_aiBlocked) {
-      AppSnackBar.warning(context, 'Ghi chú Vault/Khóa được cô lập hoàn toàn khỏi AI');
+      AppSnackBar.warning(context, 'Ghi chú Veil Keep/Khóa được cô lập hoàn toàn khỏi AI');
       return;
     }
 
@@ -754,7 +754,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
   Future<void> _autoTagWithAi() async {
     if (_aiBlocked) {
-      AppSnackBar.warning(context, 'Không thể Auto-Tag ghi chú Vault/Khóa');
+      AppSnackBar.warning(context, 'Không thể Auto-Tag ghi chú Veil Keep/Khóa');
       return;
     }
     setState(() => _isAiProcessing = true);

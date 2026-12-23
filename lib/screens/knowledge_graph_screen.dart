@@ -64,7 +64,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
               child: Padding(
                 padding: const EdgeInsets.all(24),
                 child: Text(
-                  'Chưa có ghi chú nào để vẽ biểu đồ (các ghi chú Vault/Khóa luôn được ẩn).',
+                  'Chưa có ghi chú nào để vẽ biểu đồ (các ghi chú Veil Keep/Khóa luôn được ẩn).',
                   textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),

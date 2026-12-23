@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models/note.dart';
 import '../services/sync_service.dart';
@@ -6,6 +7,7 @@ import '../services/biometric_service.dart';
 import '../services/vault_pin_service.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/m3e_loading_indicator.dart';
+import '../widgets/privacy_shield_overlay.dart';
 import '../widgets/vault_item_card.dart';
 import '../widgets/vault_item_dialog.dart';
 import '../widgets/vault_pin_dialog.dart';
@@ -39,13 +41,47 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   List<Map<String, dynamic>> _vaultItems = [];
   bool _canUseBiometric = false;
   bool _hasVaultPin = false;
+  Timer? _awayLockTimer;
+  Timer? _idleLockTimer;
+  static const Duration _awayLockDuration = Duration(seconds: 15);
+  static const Duration _idleLockDuration = Duration(seconds: 60);
 
   @override
   void initState() {
     super.initState();
     _authService.addListener(_handleAuthChange);
+    PrivacyShieldOverlay.isObscured.addListener(_handlePrivacyObscuredChange);
     _loadDeletedNotes();
     _checkBiometric();
+  }
+
+  void _handlePrivacyObscuredChange() {
+    if (!_isVaultUnlocked) return;
+    if (PrivacyShieldOverlay.isObscured.value) {
+      // Start away auto-lock countdown when obscured/unfocused
+      _awayLockTimer?.cancel();
+      _awayLockTimer = Timer(_awayLockDuration, () {
+        if (mounted && _isVaultUnlocked) {
+          _lockVault();
+          AppSnackBar.warning(context, 'Đã tự động khóa Veil Keep do rời ứng dụng');
+        }
+      });
+    } else {
+      _awayLockTimer?.cancel();
+      _awayLockTimer = null;
+      _resetIdleLockTimer();
+    }
+  }
+
+  void _resetIdleLockTimer() {
+    _idleLockTimer?.cancel();
+    if (!_isVaultUnlocked) return;
+    _idleLockTimer = Timer(_idleLockDuration, () {
+      if (mounted && _isVaultUnlocked) {
+        _lockVault();
+        AppSnackBar.warning(context, 'Đã tự động khóa Veil Keep do không hoạt động');
+      }
+    });
   }
 
   void _handleAuthChange() {
@@ -186,7 +222,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
         backgroundColor: cs.surface,
         scrolledUnderElevation: 0,
         title: Text(
-          _currentPage == 0 ? 'Vault' : 'Thùng rác',
+          _currentPage == 0 ? 'Veil Keep' : 'Thùng rác',
           style: theme.textTheme.headlineSmall,
         ),
         actions: [
@@ -223,7 +259,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                 children: [
                   _buildSegmentTab(
                     index: 0,
-                    label: 'Vault',
+                    label: 'Veil Keep',
                     icon: _isVaultUnlocked
                         ? Icons.shield_rounded
                         : Icons.shield_outlined,
@@ -315,7 +351,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
     );
   }
 
-  Future<void> _completeUnlock({String message = 'Đã mở khóa Vault'}) async {
+  Future<void> _completeUnlock({String message = 'Đã mở khóa Veil Keep'}) async {
     _vaultService.setEncryptionKey('vault_key_${DateTime.now().millisecondsSinceEpoch}');
     await _loadVaultItems();
     if (!mounted) return;
@@ -325,6 +361,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
     });
     AppSnackBar.success(context, message);
     await ScreenSecurityService().setVaultActive(true);
+    _resetIdleLockTimer();
   }
 
   Future<void> _unlockWithPinFallback() async {
@@ -347,7 +384,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
       );
       if (created && mounted) {
         setState(() => _hasVaultPin = true);
-        await _completeUnlock(message: 'Đã tạo mã PIN & mở khóa Vault');
+        await _completeUnlock(message: 'Đã tạo mã PIN & mở khóa Veil Keep');
       }
     }
   }
@@ -366,7 +403,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
 
       print('🔐 Requesting biometric authentication...');
       final authResult = await _biometricService.authenticate(
-        reason: 'Xác thực để mở Vault',
+        reason: 'Xác thực để mở Veil Keep',
       );
       print('🔐 Authentication result: $authResult');
 
@@ -398,18 +435,23 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
       setState(() => _vaultItems = items);
     } catch (e) {
       if (mounted) {
-        AppSnackBar.error(context, 'Lỗi tải vault: $e');
+        AppSnackBar.error(context, 'Lỗi tải Veil Keep: $e');
       }
     }
   }
 
   void _lockVault() {
+    _awayLockTimer?.cancel();
+    _awayLockTimer = null;
+    _idleLockTimer?.cancel();
+    _idleLockTimer = null;
     _vaultService.lock();
-    setState(() {
-      _isVaultUnlocked = false;
-      _vaultItems = [];
-    });
-    
+    if (mounted) {
+      setState(() {
+        _isVaultUnlocked = false;
+        _vaultItems = [];
+      });
+    }
     // Only releases Vault's hold; global setting in Settings stays respected
     ScreenSecurityService().setVaultActive(false);
   }
@@ -469,7 +511,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
             ),
             const SizedBox(height: 20),
             Text(
-              'Vault Bảo Mật',
+              'Veil Keep',
               style: theme.textTheme.headlineSmall?.copyWith(
                 fontWeight: FontWeight.w700,
                 color: cs.onSurface,
@@ -509,7 +551,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                         ? 'Mở khóa bằng sinh trắc học'
                         : (_hasVaultPin
                             ? 'Mở khóa bằng mã PIN'
-                            : 'Tạo mã PIN & mở Vault')),
+                            : 'Tạo mã PIN & mở Veil Keep')),
               ),
               style: FilledButton.styleFrom(
                 minimumSize: const Size(0, 50),
@@ -536,7 +578,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                     const SizedBox(width: 10),
                     Flexible(
                       child: Text(
-                        'Thiết bị chưa hỗ trợ sinh trắc học. Bạn có thể tạo mã PIN riêng để bảo vệ Vault.',
+                        'Thiết bị chưa hỗ trợ sinh trắc học. Bạn có thể tạo mã PIN riêng để bảo vệ Veil Keep.',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,
                         ),
@@ -570,7 +612,10 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
       columnCount = 12;
     }
 
-    return Column(
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _resetIdleLockTimer(),
+      child: Column(
       children: [
         // Floating M3E status card
         Container(
@@ -606,7 +651,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Vault đang mở',
+                      'Veil Keep đang mở',
                       style: theme.textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.w700,
                         color: cs.onSurface,
@@ -638,7 +683,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                   backgroundColor: cs.errorContainer.withValues(alpha: 0.65),
                 ),
                 onPressed: _lockVault,
-                tooltip: 'Khóa Vault',
+                tooltip: 'Khóa Veil Keep',
               ),
             ],
           ),
@@ -668,7 +713,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                         ),
                         const SizedBox(height: 18),
                         Text(
-                          'Vault trống',
+                          'Veil Keep trống',
                           style: theme.textTheme.titleLarge?.copyWith(
                             fontWeight: FontWeight.w700,
                             color: cs.onSurface,
@@ -720,6 +765,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
                 ),
         ),
       ],
+    ),
     );
   }
 
@@ -867,6 +913,9 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
 
   @override
   void dispose() {
+    _awayLockTimer?.cancel();
+    _idleLockTimer?.cancel();
+    PrivacyShieldOverlay.isObscured.removeListener(_handlePrivacyObscuredChange);
     _authService.removeListener(_handleAuthChange);
     // Release Vault's screenshot-protection hold when leaving the screen
     ScreenSecurityService().setVaultActive(false);

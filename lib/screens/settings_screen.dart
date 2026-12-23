@@ -614,7 +614,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Icons.shield_outlined,
               color: M3ETokens.vaultSafeEmerald,
             ),
-            title: const Text('Vault bảo mật'),
+            title: const Text('Veil Keep'),
             subtitle: const Text('Chỉ lưu cục bộ'),
             trailing: const Icon(Icons.chevron_right_rounded),
             onTap: () => Navigator.push(

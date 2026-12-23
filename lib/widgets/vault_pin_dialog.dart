@@ -76,6 +76,8 @@ class _VaultPinDialogState extends State<VaultPinDialog> {
 
   @override
   void dispose() {
+    _input = '';
+    _firstPin = '';
     _keyboardFocusNode.dispose();
     super.dispose();
   }
@@ -83,22 +85,22 @@ class _VaultPinDialogState extends State<VaultPinDialog> {
   String get _title {
     switch (_mode) {
       case _PinDialogMode.create:
-        return 'Tạo mã PIN Vault';
+        return 'Tạo mã PIN Veil Keep';
       case _PinDialogMode.confirm:
         return 'Xác nhận mã PIN';
       case _PinDialogMode.verify:
-        return 'Nhập mã PIN Vault';
+        return 'Nhập mã PIN Veil Keep';
     }
   }
 
   String get _subtitle {
     switch (_mode) {
       case _PinDialogMode.create:
-        return 'Đặt ${widget.pinLength} chữ số để bảo vệ Vault trên thiết bị này';
+        return 'Đặt ${widget.pinLength} chữ số để bảo vệ Veil Keep trên thiết bị này';
       case _PinDialogMode.confirm:
         return 'Nhập lại mã PIN vừa tạo để xác nhận';
       case _PinDialogMode.verify:
-        return 'Nhập ${widget.pinLength} chữ số để mở khóa Vault';
+        return 'Nhập ${widget.pinLength} chữ số để mở khóa Veil Keep';
     }
   }
 
@@ -141,7 +143,10 @@ class _VaultPinDialogState extends State<VaultPinDialog> {
       }
       setState(() => _isBusy = true);
       try {
-        await widget.pinService.setPin(_input);
+        final pinToSave = _input;
+        _input = '';
+        _firstPin = '';
+        await widget.pinService.setPin(pinToSave);
         if (mounted) Navigator.pop(context, true);
       } catch (e) {
         if (mounted) {
@@ -157,7 +162,9 @@ class _VaultPinDialogState extends State<VaultPinDialog> {
 
     // Verify mode
     setState(() => _isBusy = true);
-    final ok = await widget.pinService.verifyPin(_input);
+    final candidate = _input;
+    _input = '';
+    final ok = await widget.pinService.verifyPin(candidate);
     if (!mounted) return;
     if (ok) {
       Navigator.pop(context, true);
@@ -293,47 +300,55 @@ class _VaultPinDialogState extends State<VaultPinDialog> {
                           : null),
                 ),
                 const SizedBox(height: 10),
-                // Numeric keypad
-                _buildKeypadRow(['1', '2', '3'], cs),
-                const SizedBox(height: 10),
-                _buildKeypadRow(['4', '5', '6'], cs),
-                const SizedBox(height: 10),
-                _buildKeypadRow(['7', '8', '9'], cs),
-                const SizedBox(height: 10),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    SizedBox(
-                      width: 64,
-                      height: 52,
-                      child: TextButton(
-                        onPressed: () => Navigator.pop(context, false),
-                        style: TextButton.styleFrom(
-                          shape: const StadiumBorder(),
-                        ),
-                        child: Text(
-                          'Hủy',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: cs.onSurfaceVariant,
+                // Semantics-isolated numeric keypad (no IME, no ripple)
+                ExcludeSemantics(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildKeypadRow(const ['1', '2', '3'], cs),
+                      const SizedBox(height: 10),
+                      _buildKeypadRow(const ['4', '5', '6'], cs),
+                      const SizedBox(height: 10),
+                      _buildKeypadRow(const ['7', '8', '9'], cs),
+                      const SizedBox(height: 10),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          SizedBox(
+                            width: 64,
+                            height: 52,
+                            child: TextButton(
+                              onPressed: () => Navigator.pop(context, false),
+                              style: TextButton.styleFrom(
+                                shape: const StadiumBorder(),
+                              ),
+                              child: Text(
+                                'Hủy',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
+                          _buildDigitButton('0', cs),
+                          SizedBox(
+                            width: 64,
+                            height: 52,
+                            child: IconButton(
+                              onPressed:
+                                  _isBusy || _input.isEmpty ? null : _onBackspace,
+                              icon: Icon(
+                                Icons.backspace_outlined,
+                                size: 20,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                    _buildDigitButton('0', cs),
-                    SizedBox(
-                      width: 64,
-                      height: 52,
-                      child: IconButton(
-                        onPressed: _isBusy || _input.isEmpty ? null : _onBackspace,
-                        icon: Icon(
-                          Icons.backspace_outlined,
-                          size: 20,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -351,15 +366,19 @@ class _VaultPinDialogState extends State<VaultPinDialog> {
   }
 
   Widget _buildDigitButton(String digit, ColorScheme cs) {
+    // No ripple/hover highlight so shoulder-surfing or video capture cannot
+    // tell which key was pressed; handled purely in-memory without OS IME.
     return SizedBox(
       width: 64,
       height: 52,
-      child: Material(
-        color: cs.surfaceContainerHighest.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(18),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(18),
-          onTap: _isBusy ? null : () => _onDigit(digit),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: _isBusy ? null : (_) => _onDigit(digit),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: cs.surfaceContainerHighest.withValues(alpha: 0.7),
+            borderRadius: BorderRadius.circular(18),
+          ),
           child: Center(
             child: Text(
               digit,
