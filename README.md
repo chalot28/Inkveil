@@ -1,8 +1,9 @@
 <div align="center">
 
-<h1>
-  <img src="assets/icon/inkveil_logo_color.png" alt="Inkveil Logo" height="52" align="absmiddle" />&nbsp;&nbsp;Inkveil
-</h1>
+<p>
+  <img src="assets/icon/inkveil_logo_color.png" alt="Inkveil Logo" height="68" align="absmiddle" />&nbsp;&nbsp;&nbsp;
+  <img src="assets/icon/inkveil_wordmark.png" alt="Inkveil" height="58" align="absmiddle" />
+</p>
 
 ### Private, Offline-First Notes. Encrypted on Your Device.
 

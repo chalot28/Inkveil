@@ -1,0 +1,43 @@
+name: Feature Request
+description: Suggest a new feature or improvement for Inkveil
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What problem does this solve or why would this be useful?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this feature working.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Rich Text Editor / Tables
+        - Knowledge Graph / Wiki-Links
+        - Math / Sketch / Handwriting
+        - AI Assistant / RAG / Live Index
+        - Offline Speech / Meeting Recorder
+        - Veil Keep / Security / Privacy
+        - UI / UX / Design
+        - Cross-Platform / Performance
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any other approaches or workarounds you considered.
+    validations:
+      required: false
