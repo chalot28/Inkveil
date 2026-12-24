@@ -100,6 +100,22 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# Bundle native offline sherpa-onnx STT runtime libraries & Zipformer VN model if present
+set(SHERPA_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../native/sherpa/lib")
+if(IS_DIRECTORY "${SHERPA_LIB_DIR}")
+  file(GLOB SHERPA_LIBS "${SHERPA_LIB_DIR}/*.so")
+  foreach(sherpa_lib ${SHERPA_LIBS})
+    install(FILES "${sherpa_lib}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+      COMPONENT Runtime)
+  endforeach()
+endif()
+set(SHERPA_MODELS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../native/sherpa/models")
+if(IS_DIRECTORY "${SHERPA_MODELS_DIR}")
+  install(DIRECTORY "${SHERPA_MODELS_DIR}"
+    DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/sherpa"
+    COMPONENT Runtime)
+endif()
+
 # Bundle native offline Vosk STT runtime library if present
 set(VOSK_LIB_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../native/vosk/libvosk.so")
 if(EXISTS "${VOSK_LIB_FILE}")

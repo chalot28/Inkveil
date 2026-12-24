@@ -23,8 +23,8 @@ void main() {
     bridge.disposeModel();
   });
 
-  test('SpeechService detects ffi-vosk as primary Linux backend', () async {
+  test('SpeechService detects bundled offline Linux backend', () async {
     final backend = await SpeechService.detectLinuxBackend();
-    expect(backend, 'ffi-vosk');
+    expect(backend, anyOf('ffi-sherpa', 'ffi-vosk'));
   });
 }

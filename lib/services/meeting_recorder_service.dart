@@ -198,7 +198,8 @@ class MeetingRecorderService {
         );
       }
 
-      final threads = Platform.numberOfProcessors.clamp(2, 8);
+      // Reserve headroom for the desktop UI so offline transcription does not stall the app
+      final threads = (Platform.numberOfProcessors - 2).clamp(2, 4);
       final res = await Process.run(bin, [
         '-m',
         model,

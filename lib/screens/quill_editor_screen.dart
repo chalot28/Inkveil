@@ -19,6 +19,7 @@ import '../services/speech_service.dart';
 import '../services/sync_service.dart';
 import '../services/wiki_link_parser.dart';
 import '../theme/m3e_tokens.dart';
+import '../widgets/ai_processing_overlay.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/quill_table_embed.dart';
@@ -54,6 +55,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   int _dictationInsertedLen = 0;
   String _dictationCurrentText = '';
   Timer? _dictationTypewriterTimer;
+  Timer? _dictationThrottleTimer;
+  String? _pendingDictationText;
+  Timer? _mathDebounceTimer;
+  Timer? _duplicateDebounceTimer;
 
   late TextEditingController _titleController;
   late QuillController _quillController;
@@ -175,29 +180,44 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   bool _isNormalizingTables = false;
 
   void _onTextChanged() {
-    if (!_isNormalizingTables) {
-      _isNormalizingTables = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        try {
-          if (mounted) ensureTableBlockIsolation(_quillController);
-        } finally {
-          _isNormalizingTables = false;
+    // Skip expensive per-chunk document scans while streaming dictation so the UI stays 60fps.
+    if (!_isDictating) {
+      if (!_isNormalizingTables) {
+        _isNormalizingTables = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          try {
+            if (mounted) ensureTableBlockIsolation(_quillController);
+          } finally {
+            _isNormalizingTables = false;
+          }
+        });
+      }
+      _scheduleDeferredEditorChecks();
+    }
+    _markDirty();
+  }
+
+  void _scheduleDeferredEditorChecks() {
+    _mathDebounceTimer?.cancel();
+    _mathDebounceTimer = Timer(const Duration(milliseconds: 180), () {
+      if (mounted && !_isDictating) _evaluateCurrentLineMath();
+    });
+
+    if (!_aiBlocked && _allNotes.isNotEmpty) {
+      _duplicateDebounceTimer?.cancel();
+      _duplicateDebounceTimer = Timer(const Duration(milliseconds: 650), () {
+        if (!mounted || _isDictating || _aiBlocked || _allNotes.isEmpty) return;
+        final matches = DuplicateDetector.findSimilarNotes(
+          draftTitle: _titleController.text,
+          draftContent: _quillController.document.toPlainText(),
+          existingNotes: _allNotes,
+          excludeNoteId: widget.note?.id,
+        );
+        if (matches.length != _duplicates.length) {
+          setState(() => _duplicates = matches);
         }
       });
     }
-    _evaluateCurrentLineMath();
-    if (!_aiBlocked && _allNotes.isNotEmpty) {
-      final matches = DuplicateDetector.findSimilarNotes(
-        draftTitle: _titleController.text,
-        draftContent: _quillController.document.toPlainText(),
-        existingNotes: _allNotes,
-        excludeNoteId: widget.note?.id,
-      );
-      if (matches.length != _duplicates.length) {
-        setState(() => _duplicates = matches);
-      }
-    }
-    _markDirty();
   }
 
   void _markDirty() {
@@ -548,6 +568,9 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   @override
   void dispose() {
     _dictationTypewriterTimer?.cancel();
+    _dictationThrottleTimer?.cancel();
+    _mathDebounceTimer?.cancel();
+    _duplicateDebounceTimer?.cancel();
     _speechService.cancel();
     _flushAndSyncOnExit();
     _smartSync.dispose();
@@ -1240,6 +1263,32 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                     if (_backlinks.isNotEmpty) _buildBacklinksFooter(colorScheme),
                   ],
                 ),
+                // AI / Dictation / Offline Transcription translucent veil overlay
+                ValueListenableBuilder<bool>(
+                  valueListenable: _meetingRecorder.isTranscribing,
+                  builder: (context, isTranscribing, _) {
+                    final showProcessing = _isAiProcessing || isTranscribing;
+                    final showOverlay = showProcessing || _isDictating;
+                    final label = isTranscribing
+                        ? 'AI đang chép lời offline...'
+                        : _isAiProcessing
+                            ? 'AI đang xử lý ghi chú...'
+                            : 'Đang nghe giọng nói...';
+                    return Positioned.fill(
+                      child: AiProcessingOverlay(
+                        visible: showOverlay,
+                        mode: showProcessing
+                            ? AiOverlayMode.processing
+                            : AiOverlayMode.listening,
+                        label: label,
+                        blockInteraction: true,
+                        onStop: _isDictating && !showProcessing
+                            ? _toggleDictation
+                            : null,
+                      ),
+                    );
+                  },
+                ),
                 // M3 Expressive floating formatting pill dock at bottom
                 AnimatedPositioned(
                   duration: M3ETokens.springDuration,
@@ -1392,9 +1441,36 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     );
   }
 
+  /// Schedules a throttled live dictation update (~100ms) so rapid partial
+  /// hypotheses never spam Quill rebuilds, while flushing immediately when
+  /// [finalize] is true.
+  void _applyLiveDictationText(String rawText, {bool finalize = false}) {
+    if (finalize) {
+      _dictationThrottleTimer?.cancel();
+      _dictationThrottleTimer = null;
+      _pendingDictationText = null;
+      _commitLiveDictationText(rawText, finalize: true);
+      _scheduleDeferredEditorChecks();
+      return;
+    }
+
+    _pendingDictationText = rawText;
+    if (_dictationThrottleTimer?.isActive == true) return;
+
+    _commitLiveDictationText(rawText, finalize: false);
+    _pendingDictationText = null;
+    _dictationThrottleTimer = Timer(const Duration(milliseconds: 100), () {
+      final queued = _pendingDictationText;
+      _pendingDictationText = null;
+      if (queued != null && mounted) {
+        _commitLiveDictationText(queued, finalize: false);
+      }
+    });
+  }
+
   /// Replaces only the changed suffix at [_dictationAnchorOffset] so live
   /// speech streams straight into the cursor with zero flicker.
-  void _applyLiveDictationText(String rawText, {bool finalize = false}) {
+  void _commitLiveDictationText(String rawText, {bool finalize = false}) {
     final docLen = _quillController.document.length;
     final maxIdx = docLen > 0 ? docLen - 1 : 0;
 
@@ -1473,9 +1549,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   Future<void> _toggleDictation() async {
     if (_isDictating) {
       final alreadyStreamed = _dictationCurrentText.isNotEmpty;
+      // Hide the overlay and unlock the editor immediately on tap (don't wait for arecord/Vosk shutdown).
+      setState(() => _isDictating = false);
       final linuxTranscript = await _speechService.stopListening();
       if (!mounted) return;
-      setState(() => _isDictating = false);
 
       if (!alreadyStreamed &&
           linuxTranscript != null &&
@@ -1487,11 +1564,14 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         // Commit trailing space cleanly if live stream didn't finalize yet
         _applyLiveDictationText(_dictationCurrentText, finalize: true);
       }
+      _scheduleDeferredEditorChecks();
       return;
     }
 
-    // Cancel any previous unfinished typewriter stream cleanly
+    // Cancel any previous unfinished typewriter/throttle timers cleanly
     _dictationTypewriterTimer?.cancel();
+    _dictationThrottleTimer?.cancel();
+    _pendingDictationText = null;
 
     // Anchor strictly at the current cursor position
     final docLen = _quillController.document.length;

@@ -189,14 +189,14 @@ class VoskFfiBridge {
   VoskChunkResult acceptPcmChunk(List<int> pcmBytes) {
     final rec = _activeRecognizer;
     if (rec == null || pcmBytes.isEmpty) return const VoskChunkResult();
+    // Ensure 16-bit S16_LE sample alignment (even byte length).
+    final alignedLen = pcmBytes.length & ~1;
+    if (alignedLen <= 0) return const VoskChunkResult();
 
-    final buf = calloc<Int8>(pcmBytes.length);
+    final buf = calloc<Uint8>(alignedLen);
     try {
-      final view = buf.asTypedList(pcmBytes.length);
-      for (var i = 0; i < pcmBytes.length; i++) {
-        view[i] = pcmBytes[i];
-      }
-      final isEndpoint = _acceptWaveform(rec, buf, pcmBytes.length);
+      buf.asTypedList(alignedLen).setRange(0, alignedLen, pcmBytes);
+      final isEndpoint = _acceptWaveform(rec, buf.cast<Int8>(), alignedLen);
       if (isEndpoint != 0) {
         final raw = _result(rec).toDartString();
         final text = _extractJsonField(raw, 'text');

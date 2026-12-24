@@ -1,9 +1,92 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data' show BytesBuilder;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:speech_to_text/speech_to_text.dart';
+import 'sherpa_ffi_bridge.dart';
 import 'vosk_ffi_bridge.dart';
+
+/// Top-level entrypoint for the background sherpa-onnx Zipformer isolate.
+/// Decodes full utterance PCM buffers (~29x faster than real-time on CPU)
+/// completely off the Flutter UI thread.
+void _sherpaWorkerIsolate(SendPort mainSendPort) {
+  final workerPort = ReceivePort();
+  mainSendPort.send(workerPort.sendPort);
+
+  final bridge = SherpaFfiBridge();
+  bool loaded = false;
+
+  workerPort.listen((message) {
+    if (message is! Map) return;
+    final cmd = message['cmd'];
+    if (cmd == 'load') {
+      final modelDir = message['modelDir'] as String;
+      loaded = bridge.ensureLoaded(modelDir: modelDir, numThreads: 2);
+      mainSendPort.send({'type': 'loaded', 'ok': loaded});
+    } else if (cmd == 'decode' && loaded) {
+      final id = message['id'] as int;
+      final bytes = message['bytes'] as Uint8List;
+      final isFinal = message['isFinal'] == true;
+      final text = bridge.decodeS16Pcm(bytes, sampleRate: 16000);
+      mainSendPort.send({
+        'type': 'decoded',
+        'id': id,
+        'text': text,
+        'isFinal': isFinal,
+      });
+    } else if (cmd == 'dispose') {
+      bridge.dispose();
+      workerPort.close();
+    }
+  });
+}
+
+/// Top-level entrypoint for the background Vosk decoding isolate.
+/// Keeps Kaldi acoustic decoding completely off the Flutter UI thread.
+void _voskWorkerIsolate(SendPort mainSendPort) {
+  final workerPort = ReceivePort();
+  mainSendPort.send(workerPort.sendPort);
+
+  final bridge = VoskFfiBridge();
+  bool started = false;
+
+  workerPort.listen((message) {
+    if (message is Map) {
+      final cmd = message['cmd'];
+      if (cmd == 'start') {
+        final modelDir = message['modelDir'] as String;
+        final sampleRate = (message['sampleRate'] as num?)?.toDouble() ?? 16000.0;
+        started = bridge.startSession(modelDir: modelDir, sampleRate: sampleRate);
+        mainSendPort.send({'type': 'started', 'ok': started});
+      } else if (cmd == 'chunk' && started) {
+        final bytes = message['bytes'] as Uint8List;
+        final res = bridge.acceptPcmChunk(bytes);
+        if (res.hasUpdate) {
+          mainSendPort.send({
+            'type': 'result',
+            'committed': res.committed,
+            'partial': res.partial,
+          });
+        }
+      } else if (cmd == 'finish') {
+        final tail = started ? bridge.finishSession() : '';
+        started = false;
+        mainSendPort.send({'type': 'finished', 'tail': tail});
+      } else if (cmd == 'cancel') {
+        if (started) {
+          bridge.cancelSession();
+          started = false;
+        }
+        mainSendPort.send({'type': 'cancelled'});
+      } else if (cmd == 'dispose') {
+        bridge.disposeModel();
+        workerPort.close();
+      }
+    }
+  });
+}
 
 /// Pure Speech-to-Text service (NO cloud LLM calls / NO Groq/Gemini tokens).
 /// - Android / iOS / macOS / Windows / Web: uses native OS `speech_to_text`.
@@ -17,15 +100,177 @@ class SpeechService {
   bool _initialized = false;
 
   // Linux local recording / streaming state
-  final VoskFfiBridge _voskFfi = VoskFfiBridge();
   Process? _linuxRecordProc;
   StreamSubscription<List<int>>? _linuxPcmSub;
+  StreamSubscription<List<int>>? _linuxStderrSub;
   String? _linuxTempWavPath;
   bool _isLinuxListening = false;
   bool _isLinuxFfiActive = false;
   final List<String> _ffiCommittedSegments = [];
   String _ffiLastPartial = '';
+  int? _pendingOddByte;
   void Function(String recognizedWords, bool isFinal)? _ffiOnResult;
+
+  // Dedicated background isolate for sherpa-onnx Zipformer decoding
+  Isolate? _sherpaIsolate;
+  SendPort? _sherpaSendPort;
+  Completer<bool>? _sherpaLoadCompleter;
+  final Map<int, Completer<String>> _sherpaDecodeCompleters = {};
+  int _sherpaNextId = 1;
+  bool _isLinuxSherpaActive = false;
+  final BytesBuilder _sherpaBuffer = BytesBuilder(copy: false);
+  Timer? _sherpaPreviewTimer;
+  bool _sherpaPreviewBusy = false;
+  int _sherpaSilentMs = 0;
+  bool _sherpaHasSpeech = false;
+
+  static double _computeRmsS16(List<int> bytes) {
+    final samples = bytes.length >> 1;
+    if (samples <= 0) return 0.0;
+    var sumSq = 0.0;
+    for (var i = 0; i + 1 < bytes.length; i += 2) {
+      var s = bytes[i] | (bytes[i + 1] << 8);
+      if (s >= 0x8000) s -= 0x10000;
+      sumSq += s * s;
+    }
+    return sumSq / samples;
+  }
+
+  Future<bool> _ensureSherpaIsolate(String modelDir) async {
+    if (_sherpaIsolate == null || _sherpaSendPort == null) {
+      final recvPort = ReceivePort();
+      final ready = Completer<SendPort>();
+      recvPort.listen((msg) {
+        if (msg is SendPort) {
+          if (!ready.isCompleted) ready.complete(msg);
+          return;
+        }
+        if (msg is! Map) return;
+        final type = msg['type'];
+        if (type == 'loaded') {
+          if (_sherpaLoadCompleter != null &&
+              !_sherpaLoadCompleter!.isCompleted) {
+            _sherpaLoadCompleter!.complete(msg['ok'] == true);
+          }
+        } else if (type == 'decoded') {
+          final id = msg['id'] as int?;
+          final text = (msg['text'] as String?) ?? '';
+          if (id != null) {
+            final c = _sherpaDecodeCompleters.remove(id);
+            if (c != null && !c.isCompleted) c.complete(text);
+          }
+        }
+      });
+      try {
+        _sherpaIsolate = await Isolate.spawn(
+          _sherpaWorkerIsolate,
+          recvPort.sendPort,
+          debugName: 'inkveil-sherpa-worker',
+        );
+        _sherpaSendPort = await ready.future.timeout(
+          const Duration(seconds: 5),
+        );
+      } catch (_) {
+        recvPort.close();
+        _sherpaIsolate?.kill(priority: Isolate.immediate);
+        _sherpaIsolate = null;
+        _sherpaSendPort = null;
+        return false;
+      }
+    }
+
+    _sherpaLoadCompleter = Completer<bool>();
+    _sherpaSendPort!.send({'cmd': 'load', 'modelDir': modelDir});
+    final ok = await _sherpaLoadCompleter!.future.timeout(
+      const Duration(seconds: 15),
+      onTimeout: () => false,
+    );
+    _sherpaLoadCompleter = null;
+    return ok;
+  }
+
+  Future<String> _sherpaDecode(Uint8List bytes, {bool isFinal = false}) {
+    if (_sherpaSendPort == null || bytes.length < 3200) {
+      return Future.value('');
+    }
+    final id = _sherpaNextId++;
+    final c = Completer<String>();
+    _sherpaDecodeCompleters[id] = c;
+    _sherpaSendPort!.send({
+      'cmd': 'decode',
+      'id': id,
+      'bytes': bytes,
+      'isFinal': isFinal,
+    });
+    return c.future.timeout(const Duration(seconds: 8), onTimeout: () {
+      _sherpaDecodeCompleters.remove(id);
+      return '';
+    });
+  }
+
+  // Dedicated background isolate for non-blocking Vosk decoding
+  Isolate? _voskIsolate;
+  SendPort? _voskSendPort;
+  Completer<bool>? _voskStartCompleter;
+  Completer<String>? _voskFinishCompleter;
+
+  Future<bool> _ensureVoskIsolate() async {
+    if (_voskIsolate != null && _voskSendPort != null) return true;
+    final recvPort = ReceivePort();
+    final readyCompleter = Completer<SendPort>();
+
+    recvPort.listen((msg) {
+      if (msg is SendPort) {
+        if (!readyCompleter.isCompleted) readyCompleter.complete(msg);
+        return;
+      }
+      if (msg is! Map) return;
+      final type = msg['type'];
+      if (type == 'started') {
+        if (_voskStartCompleter != null && !_voskStartCompleter!.isCompleted) {
+          _voskStartCompleter!.complete(msg['ok'] == true);
+        }
+      } else if (type == 'result' && _isLinuxFfiActive) {
+        final committed = (msg['committed'] as String?) ?? '';
+        final partial = (msg['partial'] as String?) ?? '';
+        if (committed.isNotEmpty) {
+          _ffiCommittedSegments.add(committed);
+          _ffiLastPartial = '';
+          final full = _ffiCommittedSegments.join(' ').trim();
+          _ffiOnResult?.call(full, false);
+        } else if (partial.isNotEmpty && partial != _ffiLastPartial) {
+          _ffiLastPartial = partial;
+          final combined = [..._ffiCommittedSegments, partial]
+              .where((s) => s.isNotEmpty)
+              .join(' ')
+              .trim();
+          _ffiOnResult?.call(combined, false);
+        }
+      } else if (type == 'finished') {
+        if (_voskFinishCompleter != null && !_voskFinishCompleter!.isCompleted) {
+          _voskFinishCompleter!.complete((msg['tail'] as String?) ?? '');
+        }
+      }
+    });
+
+    try {
+      _voskIsolate = await Isolate.spawn(
+        _voskWorkerIsolate,
+        recvPort.sendPort,
+        debugName: 'inkveil-vosk-worker',
+      );
+      _voskSendPort = await readyCompleter.future.timeout(
+        const Duration(seconds: 5),
+      );
+      return true;
+    } catch (_) {
+      recvPort.close();
+      _voskIsolate?.kill(priority: Isolate.immediate);
+      _voskIsolate = null;
+      _voskSendPort = null;
+      return false;
+    }
+  }
 
   static bool get isLinuxDesktop => !kIsWeb && Platform.isLinux;
 
@@ -52,9 +297,12 @@ class SpeechService {
   }
 
   /// Checks whether a local offline STT backend is available on Linux.
-  /// Prefers the bundled native `libvosk.so` (zero external dependencies).
+  /// Prefers bundled `sherpa-onnx` Zipformer-vi-30M-int8, then bundled Vosk.
   static Future<String?> detectLinuxBackend() async {
     if (!isLinuxDesktop) return null;
+    if (SherpaFfiBridge.isReady) {
+      return 'ffi-sherpa';
+    }
     if (VoskFfiBridge.isLibraryAvailable && findVoskModelDir() != null) {
       return 'ffi-vosk';
     }
@@ -134,23 +382,169 @@ class SpeechService {
       return 'Không tìm thấy engine STT offline (libvosk.so hoặc model tiếng Việt).';
     }
 
-    // 1. Primary path: 100% bundled native libvosk.so + live PCM streaming
-    if (backend == 'ffi-vosk') {
-      final modelDir = findVoskModelDir();
-      if (modelDir == null || !_voskFfi.startSession(modelDir: modelDir)) {
-        return 'Không khởi tạo được model giọng nói tiếng Việt.';
+    // 0. Primary path: bundled sherpa-onnx Zipformer-vi-30M-int8 (2026) in background Isolate
+    if (backend == 'ffi-sherpa') {
+      final modelDir = SherpaFfiBridge.findModelDir();
+      if (modelDir == null || !await _ensureSherpaIsolate(modelDir)) {
+        return 'Không khởi tạo được model giọng nói tiếng Việt (Zipformer).';
       }
       try {
         _ffiCommittedSegments.clear();
         _ffiLastPartial = '';
+        _pendingOddByte = null;
+        _sherpaBuffer.clear();
+        _sherpaSilentMs = 0;
+        _sherpaHasSpeech = false;
+        _sherpaPreviewBusy = false;
+        _ffiOnResult = onResult;
+        _isLinuxSherpaActive = true;
+        _isLinuxListening = true;
+
+        _linuxRecordProc = await Process.start('arecord', [
+          '-q',
+          '--buffer-time=200000',
+          '--period-time=100000',
+          '-t',
+          'raw',
+          '-f',
+          'S16_LE',
+          '-r',
+          '16000',
+          '-c',
+          '1',
+          '-',
+        ]);
+        _linuxStderrSub =
+            _linuxRecordProc!.stderr.listen((_) {}, onError: (_) {});
+
+        // Energy threshold (~120 RMS on 16-bit PCM) works cleanly even at low mic gain.
+        const speechMeanSqThreshold = 120.0 * 120.0;
+
+        _linuxPcmSub = _linuxRecordProc!.stdout.listen(
+          (chunk) {
+            if (!_isLinuxSherpaActive || chunk.isEmpty) return;
+            final totalLen = chunk.length + (_pendingOddByte != null ? 1 : 0);
+            final alignedLen = totalLen & ~1;
+            if (alignedLen <= 0) {
+              _pendingOddByte = chunk.first;
+              return;
+            }
+            final bytes = Uint8List(alignedLen);
+            var dst = 0;
+            if (_pendingOddByte != null) {
+              bytes[dst++] = _pendingOddByte!;
+              _pendingOddByte = null;
+            }
+            final copyLen = alignedLen - dst;
+            bytes.setRange(dst, alignedLen, chunk, 0);
+            if (copyLen < chunk.length) {
+              _pendingOddByte = chunk[copyLen];
+            }
+
+            final meanSq = _computeRmsS16(bytes);
+            final chunkMs = (bytes.length / 32.0).round(); // 16kHz * 2 bytes = 32 B/ms
+            if (meanSq >= speechMeanSqThreshold) {
+              _sherpaHasSpeech = true;
+              _sherpaSilentMs = 0;
+            } else if (_sherpaHasSpeech) {
+              _sherpaSilentMs += chunkMs;
+            }
+
+            if (_sherpaHasSpeech) {
+              _sherpaBuffer.add(bytes);
+            }
+          },
+          onError: (_) {},
+        );
+
+        _sherpaPreviewTimer?.cancel();
+        _sherpaPreviewTimer =
+            Timer.periodic(const Duration(milliseconds: 550), (_) async {
+          if (!_isLinuxSherpaActive || _sherpaPreviewBusy || !_sherpaHasSpeech) {
+            return;
+          }
+          // Minimum ~0.4s of speech before decoding a preview
+          if (_sherpaBuffer.length < 12800) return;
+
+          _sherpaPreviewBusy = true;
+          try {
+            // Commit utterance after ~700ms pause OR cap segment at ~10s to keep latency tiny
+            final shouldCommit =
+                _sherpaSilentMs >= 700 || _sherpaBuffer.length >= 320000;
+            if (shouldCommit) {
+              final utt = _sherpaBuffer.takeBytes();
+              _sherpaHasSpeech = false;
+              _sherpaSilentMs = 0;
+              final text = await _sherpaDecode(utt, isFinal: true);
+              if (!_isLinuxSherpaActive) return;
+              if (text.isNotEmpty) {
+                _ffiCommittedSegments.add(text);
+                _ffiLastPartial = '';
+                _ffiOnResult?.call(_ffiCommittedSegments.join(' ').trim(), false);
+              }
+            } else {
+              final snapshot = Uint8List.fromList(_sherpaBuffer.toBytes());
+              final partial = await _sherpaDecode(snapshot);
+              if (!_isLinuxSherpaActive) return;
+              if (partial.isNotEmpty && partial != _ffiLastPartial) {
+                _ffiLastPartial = partial;
+                final combined = [..._ffiCommittedSegments, partial]
+                    .where((s) => s.isNotEmpty)
+                    .join(' ')
+                    .trim();
+                _ffiOnResult?.call(combined, false);
+              }
+            }
+          } finally {
+            _sherpaPreviewBusy = false;
+          }
+        });
+        return null;
+      } catch (e) {
+        _isLinuxSherpaActive = false;
+        _isLinuxListening = false;
+        _sherpaPreviewTimer?.cancel();
+        _sherpaPreviewTimer = null;
+        _sherpaBuffer.clear();
+        _pendingOddByte = null;
+        _ffiOnResult = null;
+        return 'Không khởi động được micro (arecord): $e';
+      }
+    }
+
+    // 1. Primary path: 100% bundled native libvosk.so in a background Isolate
+    if (backend == 'ffi-vosk') {
+      final modelDir = findVoskModelDir();
+      if (modelDir == null || !await _ensureVoskIsolate()) {
+        return 'Không khởi tạo được model giọng nói tiếng Việt.';
+      }
+      _voskStartCompleter = Completer<bool>();
+      _voskSendPort!.send({
+        'cmd': 'start',
+        'modelDir': modelDir,
+        'sampleRate': 16000.0,
+      });
+      final started = await _voskStartCompleter!.future.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => false,
+      );
+      _voskStartCompleter = null;
+      if (!started) {
+        return 'Không khởi tạo được model giọng nói tiếng Việt.';
+      }
+
+      try {
+        _ffiCommittedSegments.clear();
+        _ffiLastPartial = '';
+        _pendingOddByte = null;
         _ffiOnResult = onResult;
         _isLinuxFfiActive = true;
         _isLinuxListening = true;
 
         _linuxRecordProc = await Process.start('arecord', [
           '-q',
-          '--buffer-time=100000',
-          '--period-time=25000',
+          '--buffer-time=200000',
+          '--period-time=100000',
           '-t',
           'raw',
           '-f',
@@ -162,31 +556,46 @@ class SpeechService {
           '-',
         ]);
 
+        // Drain stderr so ALSA/PipeWire warnings never fill the pipe buffer.
+        _linuxStderrSub = _linuxRecordProc!.stderr.listen((_) {}, onError: (_) {});
+
         _linuxPcmSub = _linuxRecordProc!.stdout.listen(
           (chunk) {
-            if (!_isLinuxFfiActive || chunk.isEmpty) return;
-            final res = _voskFfi.acceptPcmChunk(chunk);
-            if (res.committed.isNotEmpty) {
-              _ffiCommittedSegments.add(res.committed);
-              _ffiLastPartial = '';
-              final full = _ffiCommittedSegments.join(' ').trim();
-              _ffiOnResult?.call(full, false);
-            } else if (res.partial.isNotEmpty && res.partial != _ffiLastPartial) {
-              _ffiLastPartial = res.partial;
-              final combined = [..._ffiCommittedSegments, res.partial]
-                  .where((s) => s.isNotEmpty)
-                  .join(' ')
-                  .trim();
-              _ffiOnResult?.call(combined, false);
+            if (!_isLinuxFfiActive || chunk.isEmpty || _voskSendPort == null) {
+              return;
             }
+            // Keep S16_LE (2-byte sample) alignment across arbitrary pipe reads.
+            final totalLen = chunk.length + (_pendingOddByte != null ? 1 : 0);
+            final alignedLen = totalLen & ~1;
+            if (alignedLen <= 0) {
+              _pendingOddByte = chunk.first;
+              return;
+            }
+
+            final bytes = Uint8List(alignedLen);
+            var dst = 0;
+            var src = 0;
+            if (_pendingOddByte != null) {
+              bytes[dst++] = _pendingOddByte!;
+              _pendingOddByte = null;
+            }
+            final copyFromChunk = alignedLen - dst;
+            bytes.setRange(dst, alignedLen, chunk, src);
+            src += copyFromChunk;
+            if (src < chunk.length) {
+              _pendingOddByte = chunk[src];
+            }
+
+            _voskSendPort!.send({'cmd': 'chunk', 'bytes': bytes});
           },
           onError: (_) {},
         );
         return null;
       } catch (e) {
-        _voskFfi.cancelSession();
+        _voskSendPort?.send({'cmd': 'cancel'});
         _isLinuxFfiActive = false;
         _isLinuxListening = false;
+        _pendingOddByte = null;
         _ffiOnResult = null;
         return 'Không khởi động được micro (arecord): $e';
       }
@@ -231,15 +640,22 @@ class SpeechService {
   }
 
   Future<String?> _stopAndTranscribeLinux() async {
-    if (_isLinuxFfiActive) {
-      _isLinuxFfiActive = false;
+    if (_isLinuxSherpaActive) {
+      _isLinuxSherpaActive = false;
       _isLinuxListening = false;
+      _sherpaPreviewTimer?.cancel();
+      _sherpaPreviewTimer = null;
+
       final proc = _linuxRecordProc;
       final sub = _linuxPcmSub;
+      final errSub = _linuxStderrSub;
       _linuxRecordProc = null;
       _linuxPcmSub = null;
+      _linuxStderrSub = null;
+      _pendingOddByte = null;
 
       await sub?.cancel();
+      await errSub?.cancel();
       if (proc != null) {
         proc.kill(ProcessSignal.sigterm);
         await proc.exitCode.timeout(
@@ -248,7 +664,57 @@ class SpeechService {
         );
       }
 
-      final tail = _voskFfi.finishSession();
+      final remaining = _sherpaBuffer.takeBytes();
+      _sherpaHasSpeech = false;
+      _sherpaSilentMs = 0;
+      if (remaining.length >= 6400) {
+        final tail = await _sherpaDecode(remaining, isFinal: true);
+        if (tail.isNotEmpty) {
+          _ffiCommittedSegments.add(tail);
+        }
+      }
+      final finalText = _ffiCommittedSegments.join(' ').trim();
+      final cb = _ffiOnResult;
+      _ffiOnResult = null;
+      _ffiCommittedSegments.clear();
+      _ffiLastPartial = '';
+      if (cb != null && finalText.isNotEmpty) {
+        cb(finalText, true);
+      }
+      return finalText.isNotEmpty ? finalText : null;
+    }
+
+    if (_isLinuxFfiActive) {
+      _isLinuxFfiActive = false;
+      _isLinuxListening = false;
+      final proc = _linuxRecordProc;
+      final sub = _linuxPcmSub;
+      final errSub = _linuxStderrSub;
+      _linuxRecordProc = null;
+      _linuxPcmSub = null;
+      _linuxStderrSub = null;
+      _pendingOddByte = null;
+
+      await sub?.cancel();
+      await errSub?.cancel();
+      if (proc != null) {
+        proc.kill(ProcessSignal.sigterm);
+        await proc.exitCode.timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => -1,
+        );
+      }
+
+      String tail = '';
+      if (_voskSendPort != null) {
+        _voskFinishCompleter = Completer<String>();
+        _voskSendPort!.send({'cmd': 'finish'});
+        tail = await _voskFinishCompleter!.future.timeout(
+          const Duration(seconds: 5),
+          onTimeout: () => '',
+        );
+        _voskFinishCompleter = null;
+      }
       if (tail.isNotEmpty) {
         _ffiCommittedSegments.add(tail);
       }
@@ -341,11 +807,30 @@ print(json.loads(rec.FinalResult()).get("text", "").strip())
 
   Future<void> cancel() async {
     if (isLinuxDesktop) {
+      if (_isLinuxSherpaActive) {
+        _isLinuxSherpaActive = false;
+        _sherpaPreviewTimer?.cancel();
+        _sherpaPreviewTimer = null;
+        _sherpaBuffer.clear();
+        _sherpaHasSpeech = false;
+        _sherpaSilentMs = 0;
+        await _linuxPcmSub?.cancel();
+        await _linuxStderrSub?.cancel();
+        _linuxPcmSub = null;
+        _linuxStderrSub = null;
+        _pendingOddByte = null;
+        _ffiOnResult = null;
+        _ffiCommittedSegments.clear();
+        _ffiLastPartial = '';
+      }
       if (_isLinuxFfiActive) {
         _isLinuxFfiActive = false;
-        _voskFfi.cancelSession();
+        _voskSendPort?.send({'cmd': 'cancel'});
         await _linuxPcmSub?.cancel();
+        await _linuxStderrSub?.cancel();
         _linuxPcmSub = null;
+        _linuxStderrSub = null;
+        _pendingOddByte = null;
         _ffiOnResult = null;
         _ffiCommittedSegments.clear();
         _ffiLastPartial = '';
