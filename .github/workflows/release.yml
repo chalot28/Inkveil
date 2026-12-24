@@ -206,6 +206,16 @@ jobs:
           flutter pub get
           mkdir -p assets && touch assets/.env
 
+      - name: Cache offline models declared in models_manifest.json
+        uses: actions/cache@v4
+        with:
+          path: |
+            native/whisper/models
+          key: models-linux-${{ hashFiles('assets/models/models_manifest.json') }}
+
+      - name: Fetch offline models from code manifest
+        run: python3 scripts/fetch_models.py --platform linux --release-only
+
       - name: Build Linux release bundle
         env:
           SYNC_WORKER_URL: ${{ secrets.SYNC_WORKER_URL }}

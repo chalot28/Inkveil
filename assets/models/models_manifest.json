@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "models": [
+    {
+      "id": "whisper-small-q5_1",
+      "engine": "whisper",
+      "fileName": "ggml-small-q5_1.bin",
+      "targetDir": "native/whisper/models",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+      "sha256": "",
+      "sizeMB": 181,
+      "platforms": ["linux"],
+      "bundleInRelease": true
+    }
+  ]
+}
