@@ -1,0 +1,472 @@
+name: Release Build (Android, Windows, Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version label (e.g. v1.4.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  # Gate 1: Strict hygiene + analysis + full test matrix before ANY release build
+  verify-hygiene-and-analyze:
+    name: Pre-Release Gate (Analyze & Hygiene)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VER="${{ github.event.inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+          else
+            VER="v$(grep '^version:' pubspec.yaml | head -n1 | awk '{print $2}' | cut -d+ -f1)"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $VER"
+
+      - name: Verify no secrets or oversized files committed
+        run: |
+          BAD_FILES=$(git ls-files | grep -E '(^|/)\.env$|(^|/)assets/\.env$|\.dev\.vars$|\.jks$|\.keystore$|\.p12$|\.pem$|^native/whisper/models/.*\.bin$' || true)
+          if [ -n "$BAD_FILES" ]; then
+            echo "::error::Forbidden files tracked in Git:"
+            echo "$BAD_FILES"
+            exit 1
+          fi
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies & placeholder .env
+        run: |
+          flutter pub get
+          mkdir -p assets && touch assets/.env
+
+      - name: Static analysis
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+  verify-tests:
+    name: Pre-Release Tests (${{ matrix.os }})
+    needs: verify-hygiene-and-analyze
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux native test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libsqlite3-dev libgtk-3-dev libstdc++6
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Create empty assets/.env placeholder (Linux)
+        if: runner.os == 'Linux'
+        run: mkdir -p assets && touch assets/.env
+
+      - name: Create empty assets/.env placeholder (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path assets | Out-Null
+          New-Item -ItemType File -Force -Path assets/.env | Out-Null
+
+      - name: Run full strict test suite
+        run: flutter test --reporter expanded --concurrency=4
+
+  # Build 1: Android (APK + AAB)
+  build-android-release:
+    name: Build Release (Android)
+    needs: [verify-hygiene-and-analyze, verify-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies & placeholder .env
+        run: |
+          flutter pub get
+          mkdir -p assets && touch assets/.env
+
+      - name: Build Android APK & App Bundle
+        env:
+          SYNC_WORKER_URL: ${{ secrets.SYNC_WORKER_URL }}
+          APP_SIGNING_SECRET: ${{ secrets.APP_SIGNING_SECRET }}
+        run: |
+          DART_DEFINES=""
+          if [ -n "$SYNC_WORKER_URL" ]; then
+            DART_DEFINES="$DART_DEFINES --dart-define=SYNC_WORKER_URL=$SYNC_WORKER_URL"
+          fi
+          if [ -n "$APP_SIGNING_SECRET" ]; then
+            DART_DEFINES="$DART_DEFINES --dart-define=APP_SIGNING_SECRET=$APP_SIGNING_SECRET"
+          fi
+          flutter build apk --release $DART_DEFINES
+          flutter build appbundle --release $DART_DEFINES
+
+      - name: Package Android artifacts & verify contents
+        run: |
+          VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
+          mkdir -p dist/android
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/android/Inkveil-${VER}-android.apk"
+          cp build/app/outputs/bundle/release/app-release.aab "dist/android/Inkveil-${VER}-android.aab"
+          python3 -c "
+          import zipfile, sys
+          apk = zipfile.ZipFile('dist/android/Inkveil-${VER}-android.apk')
+          names = apk.namelist()
+          assert any(n.endswith('classes.dex') for n in names), 'Missing classes.dex in APK'
+          assert any('flutter_assets' in n for n in names), 'Missing flutter_assets in APK'
+          print(f'APK verified: {len(names)} entries')
+          aab = zipfile.ZipFile('dist/android/Inkveil-${VER}-android.aab')
+          print(f'AAB verified: {len(aab.namelist())} entries')
+          "
+          cd dist/android
+          sha256sum * > android.sha256
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/android/*
+          if-no-files-found: error
+
+  # Build 2: Linux x64 (tar.gz)
+  build-linux-release:
+    name: Build Release (Linux)
+    needs: [verify-hygiene-and-analyze, verify-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libstdc++-12-dev libsqlite3-dev \
+            libsecret-1-dev libjsoncpp-dev
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies & placeholder .env
+        run: |
+          flutter pub get
+          mkdir -p assets && touch assets/.env
+
+      - name: Build Linux release bundle
+        env:
+          SYNC_WORKER_URL: ${{ secrets.SYNC_WORKER_URL }}
+          APP_SIGNING_SECRET: ${{ secrets.APP_SIGNING_SECRET }}
+        run: |
+          DART_DEFINES=""
+          if [ -n "$SYNC_WORKER_URL" ]; then
+            DART_DEFINES="$DART_DEFINES --dart-define=SYNC_WORKER_URL=$SYNC_WORKER_URL"
+          fi
+          if [ -n "$APP_SIGNING_SECRET" ]; then
+            DART_DEFINES="$DART_DEFINES --dart-define=APP_SIGNING_SECRET=$APP_SIGNING_SECRET"
+          fi
+          flutter build linux --release $DART_DEFINES
+
+      - name: Package Linux tar.gz & Debian .deb package
+        run: |
+          VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
+          DEB_VER="${VER#v}"
+          test -x build/linux/x64/release/bundle/note_app || test -f build/linux/x64/release/bundle/note_app
+          test -d build/linux/x64/release/bundle/data/flutter_assets
+          test -d build/linux/x64/release/bundle/lib
+          mkdir -p dist/linux
+
+          # 1. Portable tar.gz
+          tar -czf "dist/linux/Inkveil-${VER}-linux-x64.tar.gz" \
+            -C build/linux/x64/release/bundle .
+
+          # 2. Debian / Ubuntu .deb package
+          DEB_ROOT="deb_pkg/inkveil_${DEB_VER}_amd64"
+          mkdir -p "$DEB_ROOT/DEBIAN" \
+                   "$DEB_ROOT/opt/inkveil" \
+                   "$DEB_ROOT/usr/bin" \
+                   "$DEB_ROOT/usr/share/applications" \
+                   "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps"
+
+          cp -r build/linux/x64/release/bundle/* "$DEB_ROOT/opt/inkveil/"
+          chmod 755 "$DEB_ROOT/opt/inkveil/note_app"
+          ln -s /opt/inkveil/note_app "$DEB_ROOT/usr/bin/inkveil"
+
+          if [ -f assets/icon/inkveil_logo_color_light.png ]; then
+            cp assets/icon/inkveil_logo_color_light.png "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/inkveil.png"
+          elif [ -f assets/icon/icon.png ]; then
+            cp assets/icon/icon.png "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/inkveil.png"
+          fi
+
+          cat > "$DEB_ROOT/usr/share/applications/inkveil.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=Inkveil
+          Comment=Private, offline-first, end-to-end encrypted notes
+          Exec=/usr/bin/inkveil
+          Icon=inkveil
+          Terminal=false
+          Type=Application
+          Categories=Office;Utility;
+          StartupWMClass=note_app
+          EOF
+
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: inkveil
+          Version: ${DEB_VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Inkveil <noreply@github.com>
+          Depends: libgtk-3-0, libsqlite3-0, libsecret-1-0, liblzma5
+          Description: Private, offline-first, end-to-end encrypted note-taking app
+           Inkveil combines Zero-Knowledge XChaCha20-Poly1305 encryption, Veil Keep,
+           rich text editing, Knowledge Graph, offline speech, and AI tools.
+          EOF
+
+          chmod 755 "$DEB_ROOT/DEBIAN"
+          chmod 644 "$DEB_ROOT/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/linux/Inkveil-${VER}-linux-amd64.deb"
+          dpkg-deb --info "dist/linux/Inkveil-${VER}-linux-amd64.deb"
+          dpkg-deb --contents "dist/linux/Inkveil-${VER}-linux-amd64.deb" | head -n 25
+
+          cd dist/linux
+          sha256sum * > linux.sha256
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/linux/*
+          if-no-files-found: error
+
+  # Build 3: Windows x64 (Portable ZIP + Inno Setup Installer EXE)
+  build-windows-release:
+    name: Build Release (Windows)
+    needs: [verify-hygiene-and-analyze, verify-tests]
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies & placeholder .env
+        shell: pwsh
+        run: |
+          flutter pub get
+          New-Item -ItemType Directory -Force -Path assets | Out-Null
+          New-Item -ItemType File -Force -Path assets/.env | Out-Null
+
+      - name: Build Windows release bundle
+        shell: pwsh
+        env:
+          SYNC_WORKER_URL: ${{ secrets.SYNC_WORKER_URL }}
+          APP_SIGNING_SECRET: ${{ secrets.APP_SIGNING_SECRET }}
+        run: |
+          $args = @("build", "windows", "--release")
+          if ($env:SYNC_WORKER_URL) { $args += "--dart-define=SYNC_WORKER_URL=$($env:SYNC_WORKER_URL)" }
+          if ($env:APP_SIGNING_SECRET) { $args += "--dart-define=APP_SIGNING_SECRET=$($env:APP_SIGNING_SECRET)" }
+          flutter @args
+
+      - name: Ensure Inno Setup & WiX Toolset are installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Get-Command heat.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\WiX Toolset v3.11\bin\heat.exe") -and -not (Test-Path "C:\Program Files (x86)\WiX Toolset v3.14\bin\heat.exe")) {
+            choco install wixtoolset -y --no-progress
+          }
+
+      - name: Package Portable ZIP, Inno Setup EXE & WiX MSI
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.verify-hygiene-and-analyze.outputs.version }}"
+          $msiVer = ($ver -replace '^v', '') -replace '-.*$', ''
+          if ($msiVer -notmatch '^\d+\.\d+\.\d+') { $msiVer = "1.0.0" }
+
+          if (-not (Test-Path "build\windows\x64\runner\Release\note_app.exe")) {
+            throw "Missing note_app.exe in Windows release bundle"
+          }
+          if (-not (Test-Path "build\windows\x64\runner\Release\data\flutter_assets")) {
+            throw "Missing data\flutter_assets in Windows release bundle"
+          }
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+
+          # 1. Portable ZIP
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" `
+            -DestinationPath "dist\windows\Inkveil-$ver-windows-x64-portable.zip" -Force
+
+          # 2. Inno Setup Installer (.exe)
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (Test-Path $iscc) {
+            & $iscc "installers\installer_script.iss"
+            if (Test-Path "installers\Output\InkveilSetup.exe") {
+              Copy-Item "installers\Output\InkveilSetup.exe" "dist\windows\Inkveil-$ver-windows-x64-setup.exe" -Force
+            }
+          }
+
+          # 3. Windows Installer (.msi) via WiX Toolset
+          $wixDirs = @(
+            "C:\Program Files (x86)\WiX Toolset v3.14\bin",
+            "C:\Program Files (x86)\WiX Toolset v3.11\bin"
+          )
+          $wixBin = $wixDirs | Where-Object { Test-Path (Join-Path $_ "heat.exe") } | Select-Object -First 1
+          if (-not $wixBin -and (Get-Command heat.exe -ErrorAction SilentlyContinue)) {
+            $wixBin = Split-Path (Get-Command heat.exe).Source -Parent
+          }
+          if ($wixBin) {
+            $releaseDir = (Resolve-Path "build\windows\x64\runner\Release").Path
+            New-Item -ItemType Directory -Force -Path msi_build | Out-Null
+            $wixXml = @"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+            <Product Id="*" Name="Inkveil" Language="1033" Version="$msiVer" Manufacturer="Inkveil"
+                     UpgradeCode="8F4C2A91-6D3B-4E7A-9C15-3B8E0D4A7F22">
+              <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" />
+              <MajorUpgrade DowngradeErrorMessage="A newer version of Inkveil is already installed." />
+              <MediaTemplate EmbedCab="yes" />
+              <Feature Id="MainFeature" Title="Inkveil" Level="1">
+                <ComponentGroupRef Id="AppFiles" />
+                <ComponentRef Id="AppShortcut" />
+              </Feature>
+              <Directory Id="TARGETDIR" Name="SourceDir">
+                <Directory Id="ProgramFiles64Folder">
+                  <Directory Id="INSTALLFOLDER" Name="Inkveil" />
+                </Directory>
+                <Directory Id="ProgramMenuFolder">
+                  <Directory Id="ApplicationProgramsFolder" Name="Inkveil" />
+                </Directory>
+              </Directory>
+              <DirectoryRef Id="ApplicationProgramsFolder">
+                <Component Id="AppShortcut" Guid="A7E3C190-5B42-4F28-9E11-7D2C8A4B6F01" Win64="yes">
+                  <Shortcut Id="StartMenuShortcut" Name="Inkveil" Target="[INSTALLFOLDER]note_app.exe" WorkingDirectory="INSTALLFOLDER" />
+                  <RemoveFolder Id="CleanProgramsFolder" On="uninstall" />
+                  <RegistryValue Root="HKCU" Key="Software\Inkveil" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+                </Component>
+              </DirectoryRef>
+            </Product>
+          </Wix>
+          "@
+            $wixXml | Out-File -FilePath "msi_build\Product.wxs" -Encoding utf8
+
+            & "$wixBin\heat.exe" dir "$releaseDir" -cg AppFiles -gg -scom -sreg -sfrag -srd -dr INSTALLFOLDER -var var.SourceDir -out "msi_build\AppFiles.wxs"
+            & "$wixBin\candle.exe" -arch x64 -dSourceDir="$releaseDir" "msi_build\Product.wxs" "msi_build\AppFiles.wxs" -out "msi_build\"
+            & "$wixBin\light.exe" -ext WixUIExtension -cultures:en-us "msi_build\Product.wixobj" "msi_build\AppFiles.wixobj" -out "dist\windows\Inkveil-$ver-windows-x64.msi"
+          } else {
+            Write-Warning "WiX Toolset not found; skipping .msi generation."
+          }
+
+          $lines = Get-ChildItem "dist\windows" -File | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $lines | Out-File -FilePath "dist\windows\windows.sha256" -Encoding ascii
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/windows/*
+          if-no-files-found: error
+
+  # Publish: Merge all artifacts + SHA256SUMS.txt -> GitHub Release
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - verify-hygiene-and-analyze
+      - build-android-release
+      - build-linux-release
+      - build-windows-release
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 10
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect binaries & build combined SHA256SUMS.txt
+        run: |
+          mkdir -p release_files
+          find artifacts -type f ! -name '*.sha256' -exec cp {} release_files/ \;
+          cat artifacts/*/*.sha256 > release_files/SHA256SUMS.txt
+          ls -lh release_files/
+          cat release_files/SHA256SUMS.txt
+
+      - name: Publish release to GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify-hygiene-and-analyze.outputs.version }}
+          name: Inkveil ${{ needs.verify-hygiene-and-analyze.outputs.version }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(needs.verify-hygiene-and-analyze.outputs.version, '-') }}
+          files: release_files/*
+          body: |
+            ## Inkveil ${{ needs.verify-hygiene-and-analyze.outputs.version }}
+
+            Cross-platform release built and verified by automated CI (static analysis + full Linux & Windows test suites).
+
+            ### Downloads
+            - **Android:** `Inkveil-*-android.apk` (sideload) & `Inkveil-*-android.aab` (Google Play)
+            - **Windows (x64):** `Inkveil-*-windows-x64.msi` (MSI installer), `Inkveil-*-windows-x64-setup.exe` (Inno Setup), & `Inkveil-*-windows-x64-portable.zip` (portable)
+            - **Linux (x64):** `Inkveil-*-linux-amd64.deb` (Debian/Ubuntu) & `Inkveil-*-linux-x64.tar.gz` (portable)
+
+            ### Verify Checksums
+            Compare downloaded files against `SHA256SUMS.txt`.
