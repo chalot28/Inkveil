@@ -449,8 +449,8 @@ jobs:
       - name: Collect binaries & build combined SHA256SUMS.txt
         run: |
           mkdir -p release_files
-          find artifacts -type f ! -name '*.sha256' -exec cp {} release_files/ \;
-          cat artifacts/*/*.sha256 > release_files/SHA256SUMS.txt
+          find artifacts -type f ! -name '*.sha256' ! -name '*.wixpdb' -exec cp {} release_files/ \;
+          grep -v '\.wixpdb$' artifacts/*/*.sha256 > release_files/SHA256SUMS.txt
           ls -lh release_files/
           cat release_files/SHA256SUMS.txt
 
@@ -468,10 +468,24 @@ jobs:
 
             Cross-platform release built and verified by automated CI (static analysis + full Linux & Windows test suites).
 
-            ### Downloads
-            - **Android:** `Inkveil-*-android.apk` (sideload) & `Inkveil-*-android.aab` (Google Play)
-            - **Windows (x64):** `Inkveil-*-windows-x64.msi` (MSI installer), `Inkveil-*-windows-x64-setup.exe` (Inno Setup), & `Inkveil-*-windows-x64-portable.zip` (portable)
-            - **Linux (x64):** `Inkveil-*-linux-amd64.deb` (Debian/Ubuntu) & `Inkveil-*-linux-x64.tar.gz` (portable)
+            ### Android
+            | Format | Download | Notes |
+            | :--- | :--- | :--- |
+            | **APK** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-android.apk`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-android.apk) | Direct sideload install |
+            | **AAB** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-android.aab`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-android.aab) | Google Play upload bundle |
+
+            ### Windows (x64)
+            | Format | Download | Notes |
+            | :--- | :--- | :--- |
+            | **MSI** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64.msi`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64.msi) | Windows Installer (recommended) |
+            | **EXE** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64-setup.exe`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64-setup.exe) | Inno Setup installer |
+            | **ZIP** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64-portable.zip`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64-portable.zip) | Portable (no install) |
+
+            ### Linux (x64)
+            | Format | Download | Notes |
+            | :--- | :--- | :--- |
+            | **DEB** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.deb`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.deb) | Debian / Ubuntu (`sudo apt install ./Inkveil-*.deb`) |
+            | **TAR.GZ** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-x64.tar.gz`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-x64.tar.gz) | Portable archive |
 
             ### Verify Checksums
-            Compare downloaded files against `SHA256SUMS.txt`.
+            Compare downloaded files against [`SHA256SUMS.txt`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/SHA256SUMS.txt).
