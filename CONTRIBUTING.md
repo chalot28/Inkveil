@@ -26,6 +26,7 @@ Thank you for your interest in contributing to **Inkveil**! Every bug report, fe
 ```bash
 git clone https://github.com/chalot28/Inkveil.git
 cd Inkveil
+mkdir -p assets && touch assets/.env
 flutter pub get
 flutter run
 ```

@@ -24,7 +24,7 @@ Please include:
 
 ## Response Expectations
 
-- We aim to acknowledge receipt within **72 hours**.
+- We aim to acknowledge reports as soon as possible on a best-effort basis.
 - Confirmed issues will be prioritized and patched as quickly as practical.
 - Reporters will be credited in release notes if desired once a fix is published.
 

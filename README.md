@@ -1,7 +1,11 @@
 <div align="center">
 
 <p>
-  <img src="assets/icon/inkveil_wordmark.png" alt="Inkveil" height="92" align="absmiddle" />&nbsp;&nbsp;&nbsp;&nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon/inkveil_wordmark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/icon/inkveil_wordmark_light.png" />
+    <img src="assets/icon/inkveil_wordmark_light.png" alt="Inkveil" height="92" align="absmiddle" />
+  </picture>&nbsp;&nbsp;&nbsp;&nbsp;
   <img src="assets/icon/inkveil_logo_color.png" alt="Inkveil Logo" height="108" align="absmiddle" />
 </p>
 
@@ -54,6 +58,7 @@
 ### Install & Run
 
 ```bash
+mkdir -p assets && touch assets/.env
 flutter pub get
 flutter run
 ```
