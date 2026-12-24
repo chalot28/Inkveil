@@ -1726,29 +1726,7 @@ class _GeminiScreenState extends State<GeminiScreen> {
               // Chat Area
               Expanded(
                 child: _chatHistory.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            InkveilAiMark(
-                              size: 84,
-                              color: theme.colorScheme.primary.withValues(alpha: 0.78),
-                            ),
-                            const SizedBox(height: 16),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 20),
-                              child: Text(
-                                'Bắt đầu ${_getModeName(_selectedMode).toLowerCase()} với Inkveil AI',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      )
+                    ? _buildEmptyAiWorkspace(theme)
                     : ListView.builder(
                         controller: _scrollController,
                         padding: const EdgeInsets.only(left: 16, right: 16, top: 16, bottom: 8),
@@ -1939,114 +1917,132 @@ class _GeminiScreenState extends State<GeminiScreen> {
                   ),
                 ),
 
-              // Input Bar
-              Container(
-                padding: const EdgeInsets.all(8.0),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.surface,
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.05),
-                      offset: const Offset(0, -2),
-                      blurRadius: 4,
-                    ),
-                  ],
-                ),
-                child: SafeArea(
-                  child: Row(
-                    children: [
-                      // Add Button (Attachments)
-                      IconButton(
-                        onPressed: _showAttachmentOptions,
-                        icon: const Icon(Icons.add_circle_outline),
-                        tooltip: 'Thêm ảnh',
-                      ),
-                      
-                      // Text Input with Voice Mic inside pill
-                      Expanded(
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 44),
-                          padding: const EdgeInsets.fromLTRB(16, 2, 4, 2),
-                          decoration: BoxDecoration(
-                            color: theme.colorScheme.surfaceContainerHighest,
-                            borderRadius: BorderRadius.circular(24),
-                            border: _isListening
-                                ? Border.all(
-                                    color: Colors.redAccent.withValues(alpha: 0.7),
-                                    width: 1.2,
-                                  )
-                                : null,
+              // Floating M3E Composer Pill
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 760),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        constraints: const BoxConstraints(minHeight: 54),
+                        padding: const EdgeInsets.fromLTRB(6, 5, 6, 5),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(28),
+                          border: Border.all(
+                            color: _isListening
+                                ? Colors.redAccent.withValues(alpha: 0.75)
+                                : theme.colorScheme.outlineVariant.withValues(alpha: 0.35),
+                            width: _isListening ? 1.4 : 0.8,
                           ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: _textController,
-                                  focusNode: _textFocusNode,
-                                  onChanged: _onTextChanged,
-                                  onSubmitted: (_) => _sendMessage(),
-                                  maxLines: 5,
-                                  minLines: 1,
-                                  style: const TextStyle(fontSize: 13.5),
-                                  textAlignVertical: TextAlignVertical.center,
-                                  decoration: InputDecoration(
-                                    hintText: _isListening
-                                        ? 'Đang nghe... hãy nói'
-                                        : widget.initialNote != null
-                                            ? 'Hỏi về ghi chú...'
-                                            : _selectedMode == AiMode.chat 
-                                                ? 'Nhập tin nhắn...' 
-                                                : (_selectedMode == AiMode.summary || 
-                                                   _selectedMode == AiMode.noteExpert)
-                                                    ? 'Nhập yêu cầu hoặc gõ @ để chọn ghi chú...'
-                                                    : _selectedMode == AiMode.translate 
-                                                        ? 'Nhập văn bản cần dịch sang $_targetLanguage...'
-                                                        : 'Nhập yêu cầu ${_getModeName(_selectedMode).toLowerCase()}...',
-                                    hintMaxLines: 1,
-                                    hintStyle: TextStyle(
-                                      fontSize: 13.5,
-                                      color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.78),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    border: InputBorder.none,
-                                    isDense: true,
-                                    contentPadding: const EdgeInsets.symmetric(vertical: 10),
-                                  ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(
+                                alpha: theme.brightness == Brightness.dark ? 0.28 : 0.06,
+                              ),
+                              offset: const Offset(0, 4),
+                              blurRadius: 16,
+                              spreadRadius: -2,
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            // Add Button (Attachments)
+                            SizedBox(
+                              width: 40,
+                              height: 40,
+                              child: IconButton(
+                                onPressed: _showAttachmentOptions,
+                                tooltip: 'Thêm ảnh',
+                                padding: EdgeInsets.zero,
+                                icon: Icon(
+                                  Icons.add_rounded,
+                                  size: 22,
+                                  color: theme.colorScheme.onSurfaceVariant,
                                 ),
                               ),
-                              const SizedBox(width: 4),
-                              SizedBox(
-                                width: 36,
-                                height: 36,
-                                child: IconButton(
-                                  onPressed: _toggleVoiceInput,
-                                  tooltip: _isListening ? 'Dừng ghi âm' : 'Nói để nhập',
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(),
-                                  icon: Icon(
-                                    _isListening ? Icons.stop_rounded : Icons.mic_none_rounded,
-                                    color: _isListening
-                                        ? Colors.redAccent
-                                        : theme.colorScheme.onSurfaceVariant,
-                                    size: 20,
+                            ),
+
+                            // Text Input
+                            Expanded(
+                              child: TextField(
+                                controller: _textController,
+                                focusNode: _textFocusNode,
+                                onChanged: _onTextChanged,
+                                onSubmitted: (_) => _sendMessage(),
+                                maxLines: 5,
+                                minLines: 1,
+                                style: const TextStyle(fontSize: 14, height: 1.35),
+                                textAlignVertical: TextAlignVertical.center,
+                                decoration: InputDecoration(
+                                  hintText: _isListening
+                                      ? 'Đang nghe... hãy nói'
+                                      : widget.initialNote != null
+                                          ? 'Hỏi về ghi chú...'
+                                          : _selectedMode == AiMode.chat
+                                              ? 'Hỏi Inkveil AI...'
+                                              : (_selectedMode == AiMode.summary ||
+                                                      _selectedMode == AiMode.noteExpert)
+                                                  ? 'Nhập yêu cầu hoặc gõ @ để chọn ghi chú...'
+                                                  : _selectedMode == AiMode.translate
+                                                      ? 'Nhập văn bản cần dịch sang $_targetLanguage...'
+                                                      : 'Nhập yêu cầu ${_getModeName(_selectedMode).toLowerCase()}...',
+                                  hintMaxLines: 1,
+                                  hintStyle: TextStyle(
+                                    fontSize: 14,
+                                    color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.72),
+                                    overflow: TextOverflow.ellipsis,
                                   ),
+                                  border: InputBorder.none,
+                                  isDense: true,
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
                                 ),
                               ),
-                            ],
-                          ),
+                            ),
+
+                            // Voice Mic Button
+                            SizedBox(
+                              width: 40,
+                              height: 40,
+                              child: IconButton(
+                                onPressed: _toggleVoiceInput,
+                                tooltip: _isListening ? 'Dừng ghi âm' : 'Nói để nhập',
+                                padding: EdgeInsets.zero,
+                                icon: Icon(
+                                  _isListening ? Icons.stop_rounded : Icons.mic_none_rounded,
+                                  color: _isListening
+                                      ? Colors.redAccent
+                                      : theme.colorScheme.onSurfaceVariant,
+                                  size: 20,
+                                ),
+                              ),
+                            ),
+
+                            const SizedBox(width: 2),
+
+                            // Filled Circular Send / Stop Button
+                            SizedBox(
+                              width: 40,
+                              height: 40,
+                              child: IconButton.filled(
+                                onPressed: _isLoading ? _cancelGeneration : _sendMessage,
+                                padding: EdgeInsets.zero,
+                                icon: Icon(
+                                  _isLoading ? Icons.stop_rounded : Icons.arrow_upward_rounded,
+                                  size: 20,
+                                ),
+                                tooltip: _isLoading ? 'Dừng' : 'Gửi',
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                      
-                      const SizedBox(width: 8),
-                      
-                      // Send / Stop Button
-                      IconButton.filled(
-                        onPressed: _isLoading ? _cancelGeneration : _sendMessage,
-                        icon: Icon(_isLoading ? Icons.stop_rounded : Icons.send),
-                        tooltip: _isLoading ? 'Dừng' : 'Gửi',
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -2091,6 +2087,185 @@ class _GeminiScreenState extends State<GeminiScreen> {
             ),
         ],
       ),
+    );
+  }
+
+  Widget _buildEmptyAiWorkspace(ThemeData theme) {
+    final cs = theme.colorScheme;
+
+    void applyPrompt(AiMode mode, String prompt) {
+      setState(() {
+        _selectedMode = mode;
+        _textController.text = prompt;
+        _textController.selection = TextSelection.fromPosition(
+          TextPosition(offset: prompt.length),
+        );
+      });
+      _textFocusNode.requestFocus();
+    }
+
+    final actions = <({IconData icon, String title, String subtitle, VoidCallback onTap})>[
+      (
+        icon: Icons.summarize_outlined,
+        title: 'Tóm tắt ghi chú',
+        subtitle: 'Rút gọn các ý chính quan trọng',
+        onTap: () => applyPrompt(AiMode.summary, 'Tóm tắt những ý chính trong ghi chú của tôi: '),
+      ),
+      (
+        icon: Icons.manage_search_rounded,
+        title: 'Hỏi kho ghi chú',
+        subtitle: 'Tìm nhanh bằng RAG có trích dẫn',
+        onTap: _openRagCitationSheet,
+      ),
+      (
+        icon: Icons.checklist_rounded,
+        title: 'Lập kế hoạch',
+        subtitle: 'Biến ý tưởng thành việc cần làm',
+        onTap: () => applyPrompt(
+          AiMode.noteExpert,
+          'Chuyển nội dung sau thành kế hoạch và checklist cụ thể: ',
+        ),
+      ),
+      (
+        icon: Icons.translate_rounded,
+        title: 'Dịch thuật',
+        subtitle: 'Dịch mượt giữ nguyên ngữ cảnh',
+        onTap: () => applyPrompt(AiMode.translate, ''),
+      ),
+      (
+        icon: Icons.calculate_outlined,
+        title: 'Giải bài & phân tích',
+        subtitle: 'Trình bày lời giải từng bước',
+        onTap: () => applyPrompt(AiMode.solve, ''),
+      ),
+      (
+        icon: Icons.auto_fix_high_rounded,
+        title: 'Biên tập ghi chú',
+        subtitle: 'Chỉnh sửa rõ ràng, mạch lạc hơn',
+        onTap: () => applyPrompt(
+          AiMode.noteExpert,
+          'Viết lại nội dung sau cho rõ ràng và chuyên nghiệp hơn: ',
+        ),
+      ),
+    ];
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 680;
+        final cardWidth = isWide ? 220.0 : (constraints.maxWidth - 44).clamp(140.0, 260.0);
+
+        return Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  InkveilAiMark(
+                    size: isWide ? 82 : 64,
+                    color: cs.primary.withValues(alpha: 0.82),
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    'Bắt đầu ${_getModeName(_selectedMode).toLowerCase()} với Inkveil AI',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Chọn nhanh tác vụ bên dưới hoặc gõ @ để gắn ghi chú cụ thể',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 12,
+                    alignment: WrapAlignment.center,
+                    children: actions.map((a) {
+                      return SizedBox(
+                        width: isWide ? cardWidth : (constraints.maxWidth >= 340 ? (constraints.maxWidth - 52) / 2 : constraints.maxWidth - 40),
+                        child: Material(
+                          color: cs.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(18),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(18),
+                            onTap: a.onTap,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 34,
+                                    height: 34,
+                                    decoration: BoxDecoration(
+                                      color: cs.primaryContainer.withValues(alpha: 0.7),
+                                      borderRadius: BorderRadius.circular(11),
+                                    ),
+                                    child: Icon(a.icon, size: 18, color: cs.onPrimaryContainer),
+                                  ),
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    a.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelLarge?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    a.subtitle,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                      height: 1.3,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 20),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.shield_outlined,
+                        size: 14,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.75),
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          'Veil Keep và ghi chú có khóa luôn được cô lập khỏi AI',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.75),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -215,37 +215,98 @@ class _SettingsScreenState extends State<SettingsScreen> {
         elevation: 0,
         scrolledUnderElevation: 0,
       ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
-        children: [
-          _buildAccountSurface(theme, cs),
-          const SizedBox(height: 20),
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final isWide = constraints.maxWidth >= 920;
 
-          _buildSectionLabel(theme, cs, 'Giao diện'),
-          _buildAppearanceSurface(theme, cs),
-          const SizedBox(height: 20),
+          if (!isWide) {
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+              children: [
+                _buildAccountSurface(theme, cs),
+                const SizedBox(height: 20),
 
-          _buildSectionLabel(theme, cs, 'Kết nối'),
-          _buildConnectionSurface(theme, cs),
-          const SizedBox(height: 20),
+                _buildSectionLabel(theme, cs, 'Giao diện'),
+                _buildAppearanceSurface(theme, cs),
+                const SizedBox(height: 20),
 
-          _buildSectionLabel(theme, cs, 'Bảo mật & AI'),
-          _buildSecurityAndAiSurface(theme, cs),
-          const SizedBox(height: 20),
+                _buildSectionLabel(theme, cs, 'Kết nối'),
+                _buildConnectionSurface(theme, cs),
+                const SizedBox(height: 20),
 
-          _buildSectionLabel(theme, cs, 'Cập nhật phần mềm'),
-          _buildUpdateSurface(theme, cs),
-          const SizedBox(height: 24),
+                _buildSectionLabel(theme, cs, 'Bảo mật & AI'),
+                _buildSecurityAndAiSurface(theme, cs),
+                const SizedBox(height: 20),
 
-          Center(
-            child: Text(
-              'Inkveil • v${UpdateService.currentVersion}',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+                _buildSectionLabel(theme, cs, 'Cập nhật phần mềm'),
+                _buildUpdateSurface(theme, cs),
+                const SizedBox(height: 24),
+
+                Center(
+                  child: Text(
+                    'Inkveil • v${UpdateService.currentVersion}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          }
+
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1080),
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(24, 12, 24, 36),
+                children: [
+                  _buildAccountSurface(theme, cs),
+                  const SizedBox(height: 24),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _buildSectionLabel(theme, cs, 'Giao diện'),
+                            _buildAppearanceSurface(theme, cs),
+                            const SizedBox(height: 22),
+                            _buildSectionLabel(theme, cs, 'Kết nối'),
+                            _buildConnectionSurface(theme, cs),
+                            const SizedBox(height: 22),
+                            _buildSectionLabel(theme, cs, 'Cập nhật phần mềm'),
+                            _buildUpdateSurface(theme, cs),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 24),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _buildSectionLabel(theme, cs, 'Bảo mật & AI'),
+                            _buildSecurityAndAiSurface(theme, cs),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 28),
+                  Center(
+                    child: Text(
+                      'Inkveil • v${UpdateService.currentVersion}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -301,12 +362,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildSectionLabel(ThemeData theme, ColorScheme cs, String label) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
+      padding: const EdgeInsets.fromLTRB(6, 0, 6, 10),
       child: Text(
         label,
         style: theme.textTheme.labelLarge?.copyWith(
           color: cs.onSurfaceVariant,
-          fontWeight: FontWeight.w600,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.2,
         ),
       ),
     );
@@ -314,8 +376,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   BoxDecoration _surfaceDecoration(ColorScheme cs) {
     return BoxDecoration(
-      color: cs.surfaceContainerLow,
-      borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
+      color: cs.surfaceContainer,
+      borderRadius: BorderRadius.circular(24),
+      border: Border.all(
+        color: cs.outlineVariant.withValues(alpha: 0.28),
+        width: 0.8,
+      ),
     );
   }
 
