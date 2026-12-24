@@ -1,10 +1,12 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import '../models/user.dart';
 import '../providers/theme_provider.dart';
 import '../services/ai_service.dart';
 import '../services/auth_service.dart';
+import '../services/encryption_service.dart';
 import '../services/screen_security_service.dart';
 import '../services/sync_service.dart';
 import '../services/worker_api_client.dart';
@@ -725,6 +727,58 @@ class _SettingsScreenState extends State<SettingsScreen> {
             contentPadding:
                 const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
             leading: const Icon(
+              Icons.key_outlined,
+              color: M3ETokens.vaultSafeEmerald,
+            ),
+            title: const Text('Khóa mã hóa E2EE'),
+            subtitle: const Text('Tự động đồng bộ theo mật khẩu • Sao lưu / khôi phục thủ công'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: _showRecoveryKeyDialog,
+          ),
+          if (_currentUser != null) ...[
+            Divider(
+              height: 1,
+              indent: 54,
+              endIndent: 18,
+              color: cs.outlineVariant.withValues(alpha: 0.4),
+            ),
+            ListTile(
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+              leading: Icon(Icons.password_rounded, color: cs.primary),
+              title: const Text('Đổi mật khẩu tài khoản'),
+              subtitle: const Text('Tự động bọc lại khóa mã hóa cho mọi thiết bị'),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: _showChangePasswordDialog,
+            ),
+            Divider(
+              height: 1,
+              indent: 54,
+              endIndent: 18,
+              color: cs.outlineVariant.withValues(alpha: 0.4),
+            ),
+            ListTile(
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+              leading: Icon(Icons.delete_forever_outlined, color: cs.error),
+              title: Text(
+                'Xóa tài khoản & dữ liệu đám mây',
+                style: TextStyle(color: cs.error),
+              ),
+              subtitle: const Text('Xóa vĩnh viễn tài khoản và toàn bộ ghi chú trên server'),
+              onTap: _showDeleteAccountDialog,
+            ),
+          ],
+          Divider(
+            height: 1,
+            indent: 54,
+            endIndent: 18,
+            color: cs.outlineVariant.withValues(alpha: 0.4),
+          ),
+          ListTile(
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+            leading: const Icon(
               Icons.auto_awesome_outlined,
               color: M3ETokens.aiIndigo,
             ),
@@ -747,6 +801,248 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ],
       ),
     );
+  }
+
+  Future<void> _showRecoveryKeyDialog() async {
+    final encryption = EncryptionService();
+    final key = await encryption.exportRecoveryKey();
+    final importCtrl = TextEditingController();
+    if (!mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          title: const Text('Khóa mã hóa E2EE'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Khi đăng nhập bằng tài khoản, khóa này được tự động đồng bộ Zero-Knowledge theo mật khẩu của bạn. Bạn cũng có thể sao lưu hoặc nhập lại thủ công:',
+                  style: TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: SelectableText(
+                    key,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    icon: const Icon(Icons.copy_rounded, size: 18),
+                    label: const Text('Sao chép khóa'),
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: key));
+                      AppSnackBar.success(context, 'Đã sao chép khóa khôi phục');
+                    },
+                  ),
+                ),
+                const Divider(height: 20),
+                TextField(
+                  controller: importCtrl,
+                  decoration: _m3eInput(cs, label: 'Nhập khóa khôi phục (Base64)'),
+                  maxLines: 2,
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Đóng'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final input = importCtrl.text.trim();
+                if (input.isEmpty) {
+                  Navigator.pop(ctx);
+                  return;
+                }
+                try {
+                  await encryption.importRecoveryKey(input);
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (mounted) {
+                    AppSnackBar.success(
+                      context,
+                      'Đã khôi phục khóa mã hóa thành công',
+                    );
+                  }
+                } catch (e) {
+                  if (mounted) {
+                    AppSnackBar.error(context, 'Khóa không hợp lệ: $e');
+                  }
+                }
+              },
+              child: const Text('Khôi phục'),
+            ),
+          ],
+        );
+      },
+    );
+    importCtrl.dispose();
+  }
+
+  Future<void> _showChangePasswordDialog() async {
+    final currentCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          title: const Text('Đổi mật khẩu tài khoản'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: currentCtrl,
+                obscureText: true,
+                decoration: _m3eInput(cs, label: 'Mật khẩu hiện tại'),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: newCtrl,
+                obscureText: true,
+                decoration: _m3eInput(cs, label: 'Mật khẩu mới (tối thiểu 8 ký tự)'),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: confirmCtrl,
+                obscureText: true,
+                decoration: _m3eInput(cs, label: 'Xác nhận mật khẩu mới'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Hủy'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final cur = currentCtrl.text;
+                final next = newCtrl.text;
+                final confirm = confirmCtrl.text;
+                if (next.length < 8) {
+                  AppSnackBar.error(context, 'Mật khẩu mới phải từ 8 ký tự');
+                  return;
+                }
+                if (next != confirm) {
+                  AppSnackBar.error(context, 'Xác nhận mật khẩu không khớp');
+                  return;
+                }
+                final ok = await _authService.changePassword(
+                  currentPassword: cur,
+                  newPassword: next,
+                );
+                if (!ctx.mounted) return;
+                if (ok) {
+                  Navigator.pop(ctx);
+                  if (mounted) {
+                    AppSnackBar.success(context, 'Đã đổi mật khẩu & cập nhật khóa E2EE');
+                  }
+                } else {
+                  if (mounted) {
+                    AppSnackBar.error(
+                      context,
+                      _authService.lastAuthError ?? 'Đổi mật khẩu thất bại',
+                    );
+                  }
+                }
+              },
+              child: const Text('Lưu'),
+            ),
+          ],
+        );
+      },
+    );
+    currentCtrl.dispose();
+    newCtrl.dispose();
+    confirmCtrl.dispose();
+  }
+
+  Future<void> _showDeleteAccountDialog() async {
+    final passwordCtrl = TextEditingController();
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          title: Text('Xóa tài khoản', style: TextStyle(color: cs.error)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Thao tác này sẽ xóa vĩnh viễn tài khoản và toàn bộ ghi chú trên máy chủ đám mây cũng như dữ liệu cục bộ của tài khoản này. Không thể hoàn tác.',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: passwordCtrl,
+                obscureText: true,
+                decoration: _m3eInput(cs, label: 'Nhập mật khẩu để xác nhận'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Hủy'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: cs.error,
+                foregroundColor: cs.onError,
+              ),
+              onPressed: () async {
+                final ok = await _authService.deleteAccount(
+                  password: passwordCtrl.text,
+                );
+                if (!ctx.mounted) return;
+                if (ok) {
+                  Navigator.pop(ctx);
+                  if (mounted) {
+                    setState(() {
+                      _currentUser = null;
+                      _usedBytes = null;
+                    });
+                    AppSnackBar.success(context, 'Đã xóa tài khoản và dữ liệu');
+                  }
+                } else {
+                  if (mounted) {
+                    AppSnackBar.error(
+                      context,
+                      _authService.lastAuthError ?? 'Xóa tài khoản thất bại',
+                    );
+                  }
+                }
+              },
+              child: const Text('Xóa vĩnh viễn'),
+            ),
+          ],
+        );
+      },
+    );
+    passwordCtrl.dispose();
   }
 
   InputDecoration _m3eInput(

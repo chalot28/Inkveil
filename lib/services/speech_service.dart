@@ -1,22 +1,31 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:speech_to_text/speech_to_text.dart';
+import 'vosk_ffi_bridge.dart';
 
 /// Pure Speech-to-Text service (NO cloud LLM calls / NO Groq/Gemini tokens).
 /// - Android / iOS / macOS / Windows / Web: uses native OS `speech_to_text`.
-/// - Linux Desktop: records 16kHz mono WAV via `arecord` and transcribes 100%
-///   locally using `vosk` (Python, ~32MB Vietnamese model) or `whisper-cli` / `whisper`.
+/// - Linux Desktop: streams 16kHz mono PCM directly from `arecord` into the
+///   bundled `libvosk.so` via `dart:ffi` for 100% offline, zero-dependency,
+///   real-time Vietnamese dictation (falls back to python3-vosk / whisper-cli).
 class SpeechService {
   static const String defaultLocaleId = 'vi_VN';
 
   final SpeechToText _speech = SpeechToText();
   bool _initialized = false;
 
-  // Linux local recording state
+  // Linux local recording / streaming state
+  final VoskFfiBridge _voskFfi = VoskFfiBridge();
   Process? _linuxRecordProc;
+  StreamSubscription<List<int>>? _linuxPcmSub;
   String? _linuxTempWavPath;
   bool _isLinuxListening = false;
+  bool _isLinuxFfiActive = false;
+  final List<String> _ffiCommittedSegments = [];
+  String _ffiLastPartial = '';
+  void Function(String recognizedWords, bool isFinal)? _ffiOnResult;
 
   static bool get isLinuxDesktop => !kIsWeb && Platform.isLinux;
 
@@ -42,9 +51,13 @@ class SpeechService {
     }
   }
 
-  /// Checks whether a local offline STT backend (`vosk` or `whisper-cli`/`whisper`) is available on Linux.
+  /// Checks whether a local offline STT backend is available on Linux.
+  /// Prefers the bundled native `libvosk.so` (zero external dependencies).
   static Future<String?> detectLinuxBackend() async {
     if (!isLinuxDesktop) return null;
+    if (VoskFfiBridge.isLibraryAvailable && findVoskModelDir() != null) {
+      return 'ffi-vosk';
+    }
     for (final bin in ['whisper-cli', 'whisper', 'vosk-transcriber']) {
       try {
         final res = await Process.run('which', [bin]);
@@ -89,7 +102,7 @@ class SpeechService {
     required void Function(String recognizedWords, bool isFinal) onResult,
   }) async {
     if (isLinuxDesktop) {
-      return _startLinuxRecording();
+      return _startLinuxRecording(onResult: onResult);
     }
 
     if (!isSupportedPlatform) {
@@ -113,12 +126,73 @@ class SpeechService {
     return null;
   }
 
-  Future<String?> _startLinuxRecording() async {
+  Future<String?> _startLinuxRecording({
+    required void Function(String recognizedWords, bool isFinal) onResult,
+  }) async {
     final backend = await detectLinuxBackend();
     if (backend == null) {
-      return 'Chưa có engine STT offline trên Linux. Cài nhanh: pip install --user vosk (hoặc cài whisper-cli).';
+      return 'Không tìm thấy engine STT offline (libvosk.so hoặc model tiếng Việt).';
     }
 
+    // 1. Primary path: 100% bundled native libvosk.so + live PCM streaming
+    if (backend == 'ffi-vosk') {
+      final modelDir = findVoskModelDir();
+      if (modelDir == null || !_voskFfi.startSession(modelDir: modelDir)) {
+        return 'Không khởi tạo được model giọng nói tiếng Việt.';
+      }
+      try {
+        _ffiCommittedSegments.clear();
+        _ffiLastPartial = '';
+        _ffiOnResult = onResult;
+        _isLinuxFfiActive = true;
+        _isLinuxListening = true;
+
+        _linuxRecordProc = await Process.start('arecord', [
+          '-q',
+          '--buffer-time=100000',
+          '--period-time=25000',
+          '-t',
+          'raw',
+          '-f',
+          'S16_LE',
+          '-r',
+          '16000',
+          '-c',
+          '1',
+          '-',
+        ]);
+
+        _linuxPcmSub = _linuxRecordProc!.stdout.listen(
+          (chunk) {
+            if (!_isLinuxFfiActive || chunk.isEmpty) return;
+            final res = _voskFfi.acceptPcmChunk(chunk);
+            if (res.committed.isNotEmpty) {
+              _ffiCommittedSegments.add(res.committed);
+              _ffiLastPartial = '';
+              final full = _ffiCommittedSegments.join(' ').trim();
+              _ffiOnResult?.call(full, false);
+            } else if (res.partial.isNotEmpty && res.partial != _ffiLastPartial) {
+              _ffiLastPartial = res.partial;
+              final combined = [..._ffiCommittedSegments, res.partial]
+                  .where((s) => s.isNotEmpty)
+                  .join(' ')
+                  .trim();
+              _ffiOnResult?.call(combined, false);
+            }
+          },
+          onError: (_) {},
+        );
+        return null;
+      } catch (e) {
+        _voskFfi.cancelSession();
+        _isLinuxFfiActive = false;
+        _isLinuxListening = false;
+        _ffiOnResult = null;
+        return 'Không khởi động được micro (arecord): $e';
+      }
+    }
+
+    // 2. Fallback path: external CLI / Python Vosk
     try {
       final wavPath = p.join(
         Directory.systemTemp.path,
@@ -157,6 +231,39 @@ class SpeechService {
   }
 
   Future<String?> _stopAndTranscribeLinux() async {
+    if (_isLinuxFfiActive) {
+      _isLinuxFfiActive = false;
+      _isLinuxListening = false;
+      final proc = _linuxRecordProc;
+      final sub = _linuxPcmSub;
+      _linuxRecordProc = null;
+      _linuxPcmSub = null;
+
+      await sub?.cancel();
+      if (proc != null) {
+        proc.kill(ProcessSignal.sigterm);
+        await proc.exitCode.timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => -1,
+        );
+      }
+
+      final tail = _voskFfi.finishSession();
+      if (tail.isNotEmpty) {
+        _ffiCommittedSegments.add(tail);
+      }
+      final finalText = _ffiCommittedSegments.join(' ').trim();
+      final cb = _ffiOnResult;
+      _ffiOnResult = null;
+      _ffiCommittedSegments.clear();
+      _ffiLastPartial = '';
+      // Notify live listener so UI finalizes the exact cursor range cleanly
+      if (cb != null && finalText.isNotEmpty) {
+        cb(finalText, true);
+      }
+      return finalText.isNotEmpty ? finalText : null;
+    }
+
     final proc = _linuxRecordProc;
     final wavPath = _linuxTempWavPath;
     _linuxRecordProc = null;
@@ -234,6 +341,15 @@ print(json.loads(rec.FinalResult()).get("text", "").strip())
 
   Future<void> cancel() async {
     if (isLinuxDesktop) {
+      if (_isLinuxFfiActive) {
+        _isLinuxFfiActive = false;
+        _voskFfi.cancelSession();
+        await _linuxPcmSub?.cancel();
+        _linuxPcmSub = null;
+        _ffiOnResult = null;
+        _ffiCommittedSegments.clear();
+        _ffiLastPartial = '';
+      }
       final proc = _linuxRecordProc;
       final wavPath = _linuxTempWavPath;
       _linuxRecordProc = null;

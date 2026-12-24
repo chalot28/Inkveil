@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto_hash;
@@ -129,6 +130,129 @@ class EncryptionService {
     }
   }
 
+  /// Exports the current 256-bit master key as base64 for user backup (Recovery Key).
+  Future<String> exportRecoveryKey() async {
+    final key = await _getOrCreateMasterKey();
+    final bytes = await key.extractBytes();
+    return base64.encode(bytes);
+  }
+
+  /// Validates and installs a base64-encoded 256-bit master key (Recovery Key).
+  Future<void> importRecoveryKey(String base64Key) async {
+    final cleaned = base64Key.trim().replaceAll(RegExp(r'\s+'), '');
+    final Uint8List decoded;
+    try {
+      decoded = base64.decode(cleaned);
+    } catch (e) {
+      throw CryptoAuthenticationException('Invalid recovery key format: $e');
+    }
+    if (decoded.length != 32) {
+      throw const CryptoAuthenticationException(
+        'Recovery key must decode to exactly 32 bytes.',
+      );
+    }
+    await _keyStore.write(_storageKey, base64.encode(decoded));
+    _cachedKeyBytes = Uint8List.fromList(decoded);
+  }
+
+  /// Zero-Knowledge key wrapping: encrypts the local 256-bit master key using
+  /// a key derived from [password] via PBKDF2-SHA256 (off-UI isolate) + XChaCha20-Poly1305.
+  Future<String> wrapMasterKeyWithPassword(
+    String password, {
+    int iterations = PasswordHasher.defaultIterations,
+  }) async {
+    if (password.isEmpty) {
+      throw ArgumentError('Password cannot be empty');
+    }
+    final masterKey = await _getOrCreateMasterKey();
+    final masterKeyBytes = Uint8List.fromList(await masterKey.extractBytes());
+
+    final random = Random.secure();
+    final salt = Uint8List(16);
+    for (var i = 0; i < 16; i++) {
+      salt[i] = random.nextInt(256);
+    }
+
+    final derivedBytes = await PasswordHasher.deriveKeyBytesAsync(
+      password,
+      salt,
+      iterations: iterations,
+      keyLength: 32,
+    );
+    final wrappingKey = SecretKey(derivedBytes);
+    final box = await _xchacha.encrypt(masterKeyBytes, secretKey: wrappingKey);
+
+    final packed = Uint8List(
+      box.nonce.length + box.mac.bytes.length + box.cipherText.length,
+    );
+    var offset = 0;
+    packed.setRange(offset, offset + box.nonce.length, box.nonce);
+    offset += box.nonce.length;
+    packed.setRange(offset, offset + box.mac.bytes.length, box.mac.bytes);
+    offset += box.mac.bytes.length;
+    packed.setRange(offset, offset + box.cipherText.length, box.cipherText);
+
+    return 'kw1\$$iterations\$${base64.encode(salt)}\$${base64.encode(packed)}';
+  }
+
+  /// Unwraps a server-stored `kw1$...` master key bundle using [password]
+  /// and installs it locally so a new device can seamlessly decrypt synced notes.
+  Future<void> unwrapAndInstallMasterKeyWithPassword(
+    String password,
+    String wrappedBundle,
+  ) async {
+    final parts = wrappedBundle.trim().split('\$');
+    if (parts.length != 4 || parts[0] != 'kw1') {
+      throw const CryptoAuthenticationException('Invalid wrapped key format.');
+    }
+    final iterations = int.tryParse(parts[1]);
+    if (iterations == null || iterations < 10000) {
+      throw const CryptoAuthenticationException('Invalid key derivation parameters.');
+    }
+
+    final Uint8List salt;
+    final Uint8List packed;
+    try {
+      salt = base64.decode(parts[2]);
+      packed = base64.decode(parts[3]);
+    } catch (e) {
+      throw CryptoAuthenticationException('Malformed wrapped key encoding: $e');
+    }
+
+    if (packed.length <= _xchachaNonceSize + _macSize) {
+      throw const CryptoAuthenticationException('Truncated wrapped master key.');
+    }
+
+    final nonce = packed.sublist(0, _xchachaNonceSize);
+    final macBytes = packed.sublist(_xchachaNonceSize, _xchachaNonceSize + _macSize);
+    final cipherText = packed.sublist(_xchachaNonceSize + _macSize);
+
+    final derivedBytes = await PasswordHasher.deriveKeyBytesAsync(
+      password,
+      salt,
+      iterations: iterations,
+      keyLength: 32,
+    );
+    final wrappingKey = SecretKey(derivedBytes);
+    final box = SecretBox(cipherText, nonce: nonce, mac: Mac(macBytes));
+
+    final Uint8List masterKeyBytes;
+    try {
+      masterKeyBytes = Uint8List.fromList(
+        await _xchacha.decrypt(box, secretKey: wrappingKey),
+      );
+    } catch (e) {
+      throw CryptoAuthenticationException('Failed to unwrap master key: $e');
+    }
+
+    if (masterKeyBytes.length != 32) {
+      throw const CryptoAuthenticationException('Unwrapped master key has invalid length.');
+    }
+
+    await _keyStore.write(_storageKey, base64.encode(masterKeyBytes));
+    _cachedKeyBytes = masterKeyBytes;
+  }
+
   /// Encrypts [clearText] using XChaCha20-Poly1305 with a fresh 24-byte nonce.
   Future<String> encrypt(String clearText) async {
     if (clearText.isEmpty) return '';
@@ -248,6 +372,31 @@ class PasswordHasher {
       _derivedKeyLength,
     );
     return 'pbkdf2\$$iterations\$${base64.encode(salt)}\$${base64.encode(derived)}';
+  }
+
+  /// Async variant of [hashPassword] that runs PBKDF2 off the UI isolate.
+  static Future<String> hashPasswordAsync(
+    String password, {
+    int iterations = defaultIterations,
+  }) {
+    return Isolate.run(() => hashPassword(password, iterations: iterations));
+  }
+
+  /// Async variant of [verifyPassword] that runs PBKDF2 off the UI isolate.
+  static Future<bool> verifyPasswordAsync(String password, String storedHash) {
+    return Isolate.run(() => verifyPassword(password, storedHash));
+  }
+
+  /// Async key derivation helper (runs PBKDF2 off the UI isolate).
+  static Future<Uint8List> deriveKeyBytesAsync(
+    String password,
+    Uint8List salt, {
+    int iterations = defaultIterations,
+    int keyLength = _derivedKeyLength,
+  }) {
+    return Isolate.run(
+      () => _pbkdf2Sha256(utf8.encode(password), salt, iterations, keyLength),
+    );
   }
 
   static bool verifyPassword(String password, String storedHash) {

@@ -121,6 +121,10 @@ class TursoService {
 
 
   Future<List<Note>> getAllNotes() async {
+    if (useWorker) {
+      final rows = await _workerClient.listNotes(includeDeleted: false);
+      return rows.map((row) => Note.fromJson(row)).toList();
+    }
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'SELECT id, title, content, created_at, updated_at, password, deleted_at, is_favorite, user_id FROM notes WHERE deleted_at IS NULL AND user_id ${userId == null ? 'IS NULL' : '= ?'} ORDER BY updated_at DESC',
@@ -257,6 +261,13 @@ class TursoService {
 
 
   Future<Note?> getNoteById(int id) async {
+    if (useWorker) {
+      final notes = await getAllNotesIncludingDeleted();
+      for (final n in notes) {
+        if (n.id == id) return n;
+      }
+      return null;
+    }
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'SELECT id, title, content, created_at, updated_at, password, deleted_at, is_favorite, user_id FROM notes WHERE id = ? AND user_id ${userId == null ? 'IS NULL' : '= ?'}',
@@ -284,6 +295,9 @@ class TursoService {
 
 
   Future<bool> createNote(Note note) async {
+    if (useWorker) {
+      return await upsertNote(note);
+    }
     final now = DateTime.now().toIso8601String();
     final userId = await _getCurrentUserId();
     // Ưu tiên gửi nội dung đã mã hóa
@@ -367,6 +381,9 @@ class TursoService {
 
 
   Future<bool> deleteNote(int id) async {
+    if (useWorker) {
+      return await _workerClient.deleteNote(id);
+    }
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'DELETE FROM notes WHERE id = ? AND user_id ${userId == null ? 'IS NULL' : '= ?'}',
@@ -380,6 +397,10 @@ class TursoService {
 
   /// Get all deleted notes from server
   Future<List<Note>> getDeletedNotes() async {
+    if (useWorker) {
+      final all = await getAllNotesIncludingDeleted();
+      return all.where((n) => n.deletedAt != null).toList();
+    }
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'SELECT id, title, content, created_at, updated_at, password, deleted_at, user_id FROM notes WHERE deleted_at IS NOT NULL AND user_id ${userId == null ? 'IS NULL' : '= ?'} ORDER BY deleted_at DESC',
@@ -434,6 +455,12 @@ class TursoService {
 
   /// Soft delete a note on server
   Future<bool> softDeleteNote(int id) async {
+    if (useWorker) {
+      final existing = await getNoteById(id);
+      if (existing == null) return false;
+      final now = DateTime.now();
+      return await upsertNote(existing.copyWith(deletedAt: now, updatedAt: now));
+    }
     final now = DateTime.now().toIso8601String();
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
@@ -445,6 +472,13 @@ class TursoService {
 
   /// Restore a note from trash on server
   Future<bool> restoreNote(int id) async {
+    if (useWorker) {
+      final existing = await getNoteById(id);
+      if (existing == null) return false;
+      return await upsertNote(
+        existing.copyWith(deletedAt: null, updatedAt: DateTime.now()),
+      );
+    }
     final now = DateTime.now().toIso8601String();
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
@@ -456,6 +490,9 @@ class TursoService {
 
   /// Permanently delete a note on server
   Future<bool> permanentDeleteNote(int id) async {
+    if (useWorker) {
+      return await _workerClient.deleteNote(id);
+    }
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'DELETE FROM notes WHERE id = ? AND user_id ${userId == null ? 'IS NULL' : '= ?'}',
@@ -466,6 +503,12 @@ class TursoService {
 
   /// Permanently delete all deleted notes on server
   Future<bool> permanentDeleteAllDeleted() async {
+    if (useWorker) {
+      final deleted = await getDeletedNotes();
+      final purgeIds = deleted.where((n) => n.id != null).map((n) => n.id!).toList();
+      if (purgeIds.isEmpty) return true;
+      return await _workerClient.syncCompact(notes: const [], purgeIds: purgeIds);
+    }
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'DELETE FROM notes WHERE deleted_at IS NOT NULL AND user_id ${userId == null ? 'IS NULL' : '= ?'}',
@@ -492,6 +535,13 @@ class TursoService {
 
   /// Toggle favorite status on server
   Future<bool> toggleFavorite(int id, bool isFavorite) async {
+    if (useWorker) {
+      final existing = await getNoteById(id);
+      if (existing == null) return false;
+      return await upsertNote(
+        existing.copyWith(isFavorite: isFavorite, updatedAt: DateTime.now()),
+      );
+    }
     final now = DateTime.now().toIso8601String();
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(

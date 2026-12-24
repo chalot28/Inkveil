@@ -100,6 +100,27 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# Bundle native offline Vosk STT runtime library if present
+set(VOSK_LIB_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../native/vosk/libvosk.so")
+if(EXISTS "${VOSK_LIB_FILE}")
+  install(FILES "${VOSK_LIB_FILE}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+endif()
+
+# Bundle native offline whisper.cpp CLI + quantized model for meeting transcription
+set(WHISPER_BIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../native/whisper/whisper-cli")
+set(WHISPER_MODELS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../native/whisper/models")
+if(EXISTS "${WHISPER_BIN_FILE}")
+  install(PROGRAMS "${WHISPER_BIN_FILE}"
+    DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/whisper"
+    COMPONENT Runtime)
+endif()
+if(IS_DIRECTORY "${WHISPER_MODELS_DIR}")
+  install(DIRECTORY "${WHISPER_MODELS_DIR}"
+    DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/whisper"
+    COMPONENT Runtime)
+endif()
+
 foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
   install(FILES "${bundled_library}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"

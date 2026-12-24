@@ -11,6 +11,7 @@ class GeminiCompanionOverlay extends StatefulWidget {
   final String currentTitle;
   final bool isOpen;
   final VoidCallback? onToggle;
+  final VoidCallback? onOpenChat;
   final ValueChanged<String>? onTranscriptReady;
 
   const GeminiCompanionOverlay({
@@ -19,6 +20,7 @@ class GeminiCompanionOverlay extends StatefulWidget {
     required this.currentTitle,
     required this.isOpen,
     this.onToggle,
+    this.onOpenChat,
     this.onTranscriptReady,
   });
 
@@ -66,7 +68,7 @@ class _GeminiCompanionOverlayState extends State<GeminiCompanionOverlay> {
 
   void _startIntroduction() {
     if (_hasIntroduced) return;
-    _startTypewriter("Gemini đã sẵn sàng hỗ trợ bạn. ✨");
+    _startTypewriter("Chạm để hỏi AI về ghi chú này...");
     _hasIntroduced = true;
   }
 
@@ -213,7 +215,7 @@ class _GeminiCompanionOverlayState extends State<GeminiCompanionOverlay> {
       right: 16,
       child: GestureDetector(
         onDoubleTap: widget.isOpen ? widget.onToggle : null,
-        onTap: !widget.isOpen ? widget.onToggle : null,
+        onTap: widget.isOpen ? widget.onOpenChat : widget.onToggle,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 800),
           curve: Curves.easeOutQuart,
@@ -290,6 +292,22 @@ class _GeminiCompanionOverlayState extends State<GeminiCompanionOverlay> {
             ),
           ),
           const SizedBox(width: 8),
+          if (widget.onOpenChat != null) ...[
+            Tooltip(
+              message: 'Hỏi AI trực tiếp',
+              child: FilledButton.tonalIcon(
+                onPressed: widget.onOpenChat,
+                style: FilledButton.styleFrom(
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.chat_bubble_outline_rounded, size: 16),
+                label: const Text('Hỏi', style: TextStyle(fontSize: 13)),
+              ),
+            ),
+            const SizedBox(width: 6),
+          ],
           Tooltip(
             message: _isListening ? 'Dừng & chèn chữ' : 'Đọc thành chữ (thuần STT)',
             child: Material(

@@ -294,44 +294,35 @@ class SyncService {
         message: 'Đã lưu cục bộ (Vault không đồng bộ lên cloud)',
       );
     }
+    if (!_authService.isLoggedIn) {
+      return NoteSaveResult(
+        success: true,
+        id: localId,
+        isSynced: false,
+        message: 'Đã lưu cục bộ (chưa đăng nhập)',
+      );
+    }
+    if (PayloadCodec.containsImageContent(noteWithId.title) ||
+        PayloadCodec.containsImageContent(noteWithId.content)) {
+      return NoteSaveResult(
+        success: true,
+        id: localId,
+        isSynced: false,
+        message: 'Đã lưu cục bộ (cloud sync chỉ hỗ trợ văn bản)',
+      );
+    }
     try {
-      bool serverSuccess;
-      int? serverId;
-
-      if (isNew) {
-        serverSuccess = await _tursoService.createNote(noteWithId);
-        if (serverSuccess) {
-          // Lấy ID mới nhất từ server
-          final serverNotes = await _tursoService.getAllNotes();
-          if (serverNotes.isNotEmpty) {
-            serverId = serverNotes.first.id;
-            // Cập nhật ID local
-            // TODO: Cẩn thận vụ trùng lặp nếu ID server khác ID local
-            // Tạm thời update row cũ nếu có thể, hoặc chấp nhận logic hiện tại
-            final updatedNote = noteWithId.copyWith(id: serverId);
-            
-            // Xóa note tạm local cũ để tránh trùng nếu server trả về ID khác
-            if (serverId != localId) {
-               await _localDb.permanentDeleteNote(localId);
-            }
-            
-            await _localDb.upsertNote(updatedNote, isSynced: true);
-            print('☁️  Đã sync lên server: ID=$serverId (Old Local ID=$localId deleted)');
-          }
-        }
-      } else {
-        // Note đã có encryptedContent từ bước 0
-        serverSuccess = await _tursoService.updateNote(noteWithId);
-        if (serverSuccess) {
-          await _localDb.markAsSynced(noteWithId.id!);
-          print('☁️  Đã sync lên server');
-        }
+      final serverSuccess = await _tursoService.upsertNote(noteWithId);
+      if (serverSuccess) {
+        await _localDb.markAsSynced(localId);
+        print('☁️  Đã sync lên server: ID=$localId');
       }
 
       return NoteSaveResult(
         success: true,
-        id: serverId ?? localId,
+        id: localId,
         isSynced: serverSuccess,
+        message: serverSuccess ? 'Đã lưu và đồng bộ' : 'Đã lưu local, sẽ sync sau',
       );
     } catch (e) {
       print('⚠️  Không thể sync lên server: $e');
@@ -345,13 +336,28 @@ class SyncService {
   }
 
 
-  Future<NoteSaveResult> saveNote(Note note, {bool isNew = false, bool waitForSync = true}) async {
+  Future<NoteSaveResult> saveNote(
+    Note note, {
+    bool isNew = false,
+    bool waitForSync = true,
+    bool syncToCloud = true,
+  }) async {
     try {
-      final encryptedContent = await _encryptionService.encrypt(note.content);
+      final compressed = PayloadCodec.compress(note.content);
+      final encryptedContent = await _encryptionService.encrypt(compressed);
       final noteToSave = note.copyWith(encryptedContent: encryptedContent);
 
       final localId = await _localDb.upsertNote(noteToSave, isSynced: false);
       print('💾 Đã lưu local: ID=$localId');
+
+      if (!syncToCloud) {
+        return NoteSaveResult(
+          success: true,
+          id: localId,
+          isSynced: false,
+          message: 'Đã lưu cục bộ',
+        );
+      }
 
       // Cập nhật ID cho object nếu là mới
       final noteWithId = noteToSave.copyWith(id: localId);

@@ -24,6 +24,7 @@ class WorkerApiClient {
   final FlutterSecureStorage _secureStorage = const FlutterSecureStorage();
   final Uuid _uuid = const Uuid();
   String? lastAuthError;
+  String? lastError;
 
   String get baseUrl {
     if (_envWorkerUrl.isNotEmpty) {
@@ -112,10 +113,30 @@ class WorkerApiClient {
     }
   }
 
+  String _extractErrorMessage(http.Response res, String fallback) {
+    if (res.statusCode == 401) {
+      return 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.';
+    }
+    if (res.statusCode == 413) {
+      return 'Đã vượt quá dung lượng đám mây (100 MiB text).';
+    }
+    if (res.statusCode == 429) {
+      return 'Thao tác quá nhiều lần. Vui lòng thử lại sau ít phút.';
+    }
+    try {
+      final err = jsonDecode(res.body);
+      if (err is Map && err['error'] != null) {
+        return err['error'].toString();
+      }
+    } catch (_) {}
+    return '$fallback (${res.statusCode})';
+  }
+
   Future<Map<String, dynamic>?> register({
     required String username,
     required String password,
     String? email,
+    String? encryptedMasterKey,
   }) async {
     lastAuthError = null;
     final res = await sendSignedRequest(
@@ -126,6 +147,8 @@ class WorkerApiClient {
         'username': username,
         'password': password,
         if (email != null) 'email': email,
+        if (encryptedMasterKey != null && encryptedMasterKey.isNotEmpty)
+          'encrypted_master_key': encryptedMasterKey,
       },
     );
     if (res.statusCode == 201) {
@@ -134,14 +157,7 @@ class WorkerApiClient {
       if (token != null) await saveToken(token);
       return data;
     }
-    try {
-      final err = jsonDecode(res.body);
-      lastAuthError = (err is Map && err['error'] != null)
-          ? err['error'].toString()
-          : 'Lỗi đăng ký (${res.statusCode})';
-    } catch (_) {
-      lastAuthError = 'Lỗi đăng ký (${res.statusCode})';
-    }
+    lastAuthError = _extractErrorMessage(res, 'Lỗi đăng ký');
     return null;
   }
 
@@ -162,21 +178,82 @@ class WorkerApiClient {
       if (token != null) await saveToken(token);
       return data;
     }
-    try {
-      final err = jsonDecode(res.body);
-      lastAuthError = (err is Map && err['error'] != null)
-          ? err['error'].toString()
-          : 'Lỗi đăng nhập (${res.statusCode})';
-    } catch (_) {
-      lastAuthError = 'Lỗi đăng nhập (${res.statusCode})';
-    }
+    lastAuthError = _extractErrorMessage(res, 'Lỗi đăng nhập');
     return null;
+  }
+
+  Future<bool> refreshToken() async {
+    try {
+      final res = await sendSignedRequest(method: 'POST', path: '/api/auth/refresh');
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final token = data['token'] as String?;
+        if (token != null) {
+          await saveToken(token);
+          return true;
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<String?> getKeyBundle() async {
+    final res = await sendSignedRequest(method: 'GET', path: '/api/auth/key');
+    if (res.statusCode != 200) return null;
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final key = data['encrypted_master_key'];
+    return key is String && key.isNotEmpty ? key : null;
+  }
+
+  Future<bool> uploadKeyBundle(String encryptedMasterKey) async {
+    final res = await sendSignedRequest(
+      method: 'PUT',
+      path: '/api/auth/key',
+      body: {'encrypted_master_key': encryptedMasterKey},
+    );
+    return res.statusCode == 200;
+  }
+
+  Future<bool> changePassword({
+    required String currentPassword,
+    required String newPassword,
+    String? encryptedMasterKey,
+  }) async {
+    lastAuthError = null;
+    final res = await sendSignedRequest(
+      method: 'POST',
+      path: '/api/auth/change-password',
+      body: {
+        'current_password': currentPassword,
+        'new_password': newPassword,
+        if (encryptedMasterKey != null && encryptedMasterKey.isNotEmpty)
+          'encrypted_master_key': encryptedMasterKey,
+      },
+    );
+    if (res.statusCode == 200) return true;
+    lastAuthError = _extractErrorMessage(res, 'Không thể đổi mật khẩu');
+    return false;
+  }
+
+  Future<bool> deleteAccount({String? password}) async {
+    lastAuthError = null;
+    final res = await sendSignedRequest(
+      method: 'DELETE',
+      path: '/api/account',
+      body: password != null && password.isNotEmpty ? {'password': password} : null,
+    );
+    if (res.statusCode == 200) return true;
+    lastAuthError = _extractErrorMessage(res, 'Không thể xóa tài khoản');
+    return false;
   }
 
   Future<Map<String, dynamic>> getQuota() async {
     final res = await sendSignedRequest(method: 'GET', path: '/api/quota');
     if (res.statusCode != 200) {
-      throw StateError('Failed to fetch quota (${res.statusCode})');
+      lastError = _extractErrorMessage(res, 'Không thể tải dung lượng');
+      throw StateError(lastError!);
     }
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
@@ -188,7 +265,8 @@ class WorkerApiClient {
       queryParameters: includeDeleted ? {'includeDeleted': '1'} : null,
     );
     if (res.statusCode != 200) {
-      throw StateError('Failed to fetch notes (${res.statusCode})');
+      lastError = _extractErrorMessage(res, 'Không thể tải ghi chú từ cloud');
+      throw StateError(lastError!);
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     final list = (data['notes'] as List<dynamic>? ?? []);
@@ -199,6 +277,7 @@ class WorkerApiClient {
     required List<Map<String, dynamic>> notes,
     List<int> purgeIds = const [],
   }) async {
+    lastError = null;
     final res = await sendSignedRequest(
       method: 'POST',
       path: '/api/notes/sync-compact',
@@ -207,15 +286,20 @@ class WorkerApiClient {
         'purge_ids': purgeIds,
       },
     );
-    return res.statusCode == 200;
+    if (res.statusCode == 200) return true;
+    lastError = _extractErrorMessage(res, 'Đồng bộ thất bại');
+    return false;
   }
 
   Future<bool> deleteNote(int noteId) async {
+    lastError = null;
     final res = await sendSignedRequest(
       method: 'DELETE',
       path: '/api/notes/$noteId',
     );
-    return res.statusCode == 200;
+    if (res.statusCode == 200) return true;
+    lastError = _extractErrorMessage(res, 'Không thể xóa ghi chú trên cloud');
+    return false;
   }
 
   Future<bool> cleanupOldDeletedNotes({int days = 30}) async {

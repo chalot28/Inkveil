@@ -6,6 +6,7 @@ import 'ai_agent_tools.dart';
 import 'ai_context_filter.dart';
 import 'export_service.dart';
 import 'local_database_service.dart';
+import 'rag_index_service.dart';
 import 'sync_service.dart';
 
 enum AiMode {
@@ -151,34 +152,32 @@ class AiService {
   // === Search Notes for @ Mention & RAG (Strictly isolated from Vault/Locked) ===
 
   Future<List<Map<String, dynamic>>> searchNotes(String query) async {
-    final allNotes = AiContextFilter.filterAllowedNotes(await _dbService.getAllNotes());
-    if (query.isEmpty) {
-      return allNotes
-          .map((note) => {
-                'id': note.id,
-                'title': note.title,
-                'content': ExportService.extractReadableContent(note.content),
-                'tags': note.tags,
-                'updatedAt': note.updatedAt.toIso8601String(),
-              })
-          .toList();
-    }
-    final lowerQuery = query.toLowerCase();
-    return allNotes
-        .where((note) {
-          final readable = ExportService.extractReadableContent(note.content).toLowerCase();
-          return note.title.toLowerCase().contains(lowerQuery) ||
-              readable.contains(lowerQuery) ||
-              note.tags.any((t) => t.toLowerCase().contains(lowerQuery));
-        })
-        .map((note) => {
-              'id': note.id,
-              'title': note.title,
-              'content': ExportService.extractReadableContent(note.content),
-              'tags': note.tags,
-              'updatedAt': note.updatedAt.toIso8601String(),
+    final allNotes = await _dbService.getAllNotes();
+    final hits = RagIndexService().search(allNotes, query, limit: 20);
+    return hits
+        .map((hit) => {
+              'id': hit.note.id,
+              'title': hit.note.title,
+              'content': hit.bestChunk,
+              'snippet': hit.snippet,
+              'score': hit.normalizedScore,
+              'tags': hit.note.tags,
+              'updatedAt': hit.note.updatedAt.toIso8601String(),
             })
         .toList();
+  }
+
+  /// Instant local BM25 + Vietnamese-folded RAG retrieval (no network call).
+  Future<({List<RagSearchHit> hits, int indexedNotes, int indexedChunks})>
+      ragSearchLocal(String query, {int limit = 5}) async {
+    final allNotes = await _dbService.getAllNotes();
+    final indexer = RagIndexService();
+    final hits = indexer.search(allNotes, query, limit: limit);
+    return (
+      hits: hits,
+      indexedNotes: indexer.indexedNoteCount,
+      indexedChunks: indexer.indexedChunkCount,
+    );
   }
 
   /// Auto-tags an unlocked, non-vault note using AI. Returns [] for vault/locked notes.
@@ -203,46 +202,50 @@ class AiService {
     }
   }
 
-  /// Contextual RAG Q&A returning synthesized answer + cited non-vault source notes.
-  Future<({String answer, List<Note> citations})> ragQueryWithCitations(String query) async {
-    final allowed = AiContextFilter.filterAllowedNotes(await _dbService.getAllNotes());
-    final terms = query
-        .toLowerCase()
-        .split(RegExp(r'\s+'))
-        .where((w) => w.length >= 2)
-        .toSet();
-
-    final scored = <({Note note, int score, String readable})>[];
-    for (final note in allowed) {
-      final readable = ExportService.extractReadableContent(note.content);
-      final haystack = '${note.title} $readable ${note.tags.join(' ')}'.toLowerCase();
-      var score = 0;
-      for (final term in terms) {
-        if (haystack.contains(term)) score++;
-      }
-      if (score > 0 || terms.isEmpty) {
-        scored.add((note: note, score: score, readable: readable));
-      }
-    }
-    scored.sort((a, b) => b.score.compareTo(a.score));
-    final top = scored.take(4).toList();
+  /// Contextual RAG Q&A returning synthesized answer + ranked citations & snippets.
+  Future<({
+    String answer,
+    List<RagSearchHit> hits,
+    int indexedNotes,
+    int indexedChunks,
+  })> ragQueryDetailed(String query, {int limit = 5}) async {
+    final local = await ragSearchLocal(query, limit: limit);
+    final top = local.hits;
 
     if (top.isEmpty) {
       return (
-        answer: 'Không tìm thấy ghi chú phù hợp (các ghi chú Vault/Khóa được ẩn khỏi AI).',
-        citations: <Note>[],
+        answer:
+            'Không tìm thấy ghi chú phù hợp (các ghi chú Vault/Khóa luôn được ẩn khỏi AI).',
+        hits: const <RagSearchHit>[],
+        indexedNotes: local.indexedNotes,
+        indexedChunks: local.indexedChunks,
       );
     }
 
     final contextBlock = top
-        .map((e) => '### [${e.note.title}]\n${e.readable}')
+        .map((h) => '### [${h.note.title}]\n${h.bestChunk}')
         .join('\n\n');
-    final prompt = 'Dựa ONLY vào các ghi chú nguồn dưới đây để trả lời câu hỏi của người dùng. '
-        'Cuối câu trả lời hãy ghi rõ tên ghi chú nguồn bạn đã trích dẫn.\n\n'
+    final prompt =
+        'Dựa CHỈ vào các đoạn ghi chú nguồn dưới đây để trả lời ngắn gọn, rõ ràng câu hỏi của người dùng. '
+        'Nếu thông tin không đủ, hãy nói rõ. Cuối câu trả lời ghi tên ghi chú nguồn đã trích dẫn.\n\n'
         'Nguồn ghi chú:\n$contextBlock\n\nCâu hỏi: $query';
 
     final answer = await sendMessage(prompt, mode: AiMode.chat);
-    return (answer: answer, citations: top.map((e) => e.note).toList());
+    return (
+      answer: answer,
+      hits: top,
+      indexedNotes: local.indexedNotes,
+      indexedChunks: local.indexedChunks,
+    );
+  }
+
+  /// Backward-compatible wrapper returning answer + cited source notes.
+  Future<({String answer, List<Note> citations})> ragQueryWithCitations(String query) async {
+    final res = await ragQueryDetailed(query);
+    return (
+      answer: res.answer,
+      citations: res.hits.map((h) => h.note).toList(),
+    );
   }
 
   // === API Interaction (100% Groq Llama 3.1 8B) ===

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
@@ -8,6 +9,8 @@ import 'package:path/path.dart' as p;
 import '../models/note.dart';
 import '../services/ai_service.dart';
 import '../services/local_database_service.dart';
+import '../services/rag_index_service.dart';
+import '../services/speech_service.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/typing_indicator.dart';
@@ -29,6 +32,9 @@ class _GeminiScreenState extends State<GeminiScreen> {
   final ScrollController _scrollController = ScrollController();
   final ImagePicker _picker = ImagePicker();
   final AuthService _authService = AuthService();
+  final SpeechService _speechService = SpeechService();
+  bool _isListening = false;
+  String _voiceBaseText = '';
 
   List<Map<String, dynamic>> _chatHistory = [];
   List<Map<String, dynamic>> _sessions = [];
@@ -281,108 +287,415 @@ class _GeminiScreenState extends State<GeminiScreen> {
 
   Future<void> _openRagCitationSheet() async {
     final queryController = TextEditingController();
-    String? answer;
-    List<Note> citations = [];
-    bool searching = false;
+    final isWide = MediaQuery.of(context).size.width >= 720;
 
-    await showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => SafeArea(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              16,
-              16,
-              16,
-              MediaQuery.of(ctx).viewInsets.bottom + 20,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('Hỏi đáp kho ghi chú (RAG)', style: Theme.of(ctx).textTheme.titleLarge),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: queryController,
-                        decoration: const InputDecoration(
-                          hintText: 'Ví dụ: Cấu hình PC tui tính build là gì?',
-                          border: OutlineInputBorder(),
-                          isDense: true,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: searching
-                          ? null
-                          : () async {
-                              final q = queryController.text.trim();
-                              if (q.isEmpty) return;
-                              setSheetState(() => searching = true);
-                              try {
-                                final res = await _aiService.ragQueryWithCitations(q);
-                                setSheetState(() {
-                                  answer = res.answer;
-                                  citations = res.citations;
-                                  searching = false;
-                                });
-                              } catch (e) {
-                                setSheetState(() {
-                                  answer = 'Lỗi RAG: $e';
-                                  searching = false;
-                                });
-                              }
-                            },
-                      child: const Text('Hỏi'),
-                    ),
-                  ],
+    // Pre-load local index stats so the modal opens immediately with rich context
+    final initialLocal = await _aiService.ragSearchLocal('', limit: 4);
+    if (!mounted) {
+      queryController.dispose();
+      return;
+    }
+
+    String? answer;
+    List<RagSearchHit> hits = initialLocal.hits;
+    bool searching = false;
+    bool hasSubmittedAi = false;
+
+    const quickPrompts = [
+      'Tóm tắt gần đây',
+      'Việc cần làm',
+      'Ý tưởng chính',
+    ];
+
+    Widget buildRagContent(BuildContext ctx, StateSetter setSheetState) {
+      final theme = Theme.of(ctx);
+      final cs = theme.colorScheme;
+
+      Future<void> runLocalPreview(String q) async {
+        final local = await _aiService.ragSearchLocal(q, limit: 5);
+        if (!ctx.mounted) return;
+        setSheetState(() {
+          hits = local.hits;
+        });
+      }
+
+      Future<void> runAiQuery([String? overrideQuery]) async {
+        final q = (overrideQuery ?? queryController.text).trim();
+        if (q.isEmpty || searching) return;
+        if (overrideQuery != null) {
+          queryController.text = q;
+          queryController.selection = TextSelection.fromPosition(
+            TextPosition(offset: q.length),
+          );
+        }
+        setSheetState(() {
+          searching = true;
+          hasSubmittedAi = true;
+          answer = null;
+        });
+        try {
+          final res = await _aiService.ragQueryDetailed(q, limit: 5);
+          if (!ctx.mounted) return;
+          setSheetState(() {
+            answer = res.answer;
+            hits = res.hits;
+            searching = false;
+          });
+        } catch (e) {
+          if (!ctx.mounted) return;
+          setSheetState(() {
+            answer = 'Lỗi RAG: $e';
+            searching = false;
+          });
+        }
+      }
+
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (!isWide)
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: cs.outlineVariant.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(2),
                 ),
-                if (searching) ...[
-                  const SizedBox(height: 20),
-                  const Center(child: M3ELoadingIndicator(size: 36, contained: true)),
-                ],
-                if (answer != null) ...[
-                  const SizedBox(height: 14),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 220),
-                    child: SingleChildScrollView(child: MarkdownBody(data: answer!)),
+              ),
+            ),
+          // Header
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer.withValues(alpha: 0.8),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(Icons.auto_awesome_rounded, size: 20, color: cs.onPrimaryContainer),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  'Hỏi ghi chú',
+                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Đóng',
+                icon: const Icon(Icons.close_rounded),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => Navigator.pop(ctx),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          // Search Bar (Spotlight pill style)
+          Container(
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+              borderRadius: BorderRadius.circular(28),
+              border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.35)),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Row(
+              children: [
+                const SizedBox(width: 10),
+                Icon(Icons.search_rounded, size: 20, color: cs.onSurfaceVariant),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: queryController,
+                    autofocus: true,
+                    textInputAction: TextInputAction.search,
+                    onChanged: (val) => runLocalPreview(val),
+                    onSubmitted: (_) => runAiQuery(),
+                    decoration: InputDecoration(
+                      hintText: 'Tìm hoặc hỏi ghi chú...',
+                      hintStyle: TextStyle(color: cs.onSurfaceVariant.withValues(alpha: 0.75), fontSize: 14),
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                    ),
                   ),
-                ],
-                if (citations.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text('Nguồn trích dẫn (${citations.length}):',
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: citations
-                        .map(
-                          (n) => ActionChip(
-                            avatar: const Icon(Icons.article_outlined, size: 15),
-                            label: Text(n.title, style: const TextStyle(fontSize: 12)),
-                            onPressed: () {
-                              Navigator.pop(ctx);
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(builder: (_) => QuillEditorScreen(note: n)),
-                              );
-                            },
-                          ),
-                        )
-                        .toList(),
+                ),
+                if (queryController.text.isNotEmpty)
+                  IconButton(
+                    icon: const Icon(Icons.clear_rounded, size: 18),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      queryController.clear();
+                      setSheetState(() {
+                        answer = null;
+                        hasSubmittedAi = false;
+                      });
+                      runLocalPreview('');
+                    },
                   ),
-                ],
+                FilledButton.icon(
+                  onPressed: searching ? null : () => runAiQuery(),
+                  style: FilledButton.styleFrom(
+                    shape: const StadiumBorder(),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  ),
+                  icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                  label: const Text('Hỏi'),
+                ),
               ],
             ),
           ),
+          // Quick suggestion chips
+          if (!hasSubmittedAi && queryController.text.isEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: quickPrompts
+                  .map(
+                    (p) => ActionChip(
+                      avatar: Icon(Icons.bolt_rounded, size: 15, color: cs.primary),
+                      label: Text(p, style: const TextStyle(fontSize: 12)),
+                      shape: const StadiumBorder(),
+                      side: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.4)),
+                      onPressed: () => runAiQuery(p),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
+          if (searching) ...[
+            const SizedBox(height: 22),
+            Center(
+              child: Column(
+                children: [
+                  const M3ELoadingIndicator(size: 36, contained: true),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Đang trả lời...',
+                    style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          // Answer Card
+          if (answer != null) ...[
+            const SizedBox(height: 14),
+            Container(
+              width: double.infinity,
+              constraints: const BoxConstraints(maxHeight: 220),
+              padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+              decoration: BoxDecoration(
+                color: cs.primaryContainer.withValues(alpha: 0.28),
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: cs.primary.withValues(alpha: 0.18)),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.tips_and_updates_outlined, size: 16, color: cs.primary),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Câu trả lời AI',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: cs.primary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        tooltip: 'Sao chép',
+                        icon: const Icon(Icons.copy_rounded, size: 16),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: answer!));
+                          AppSnackBar.success(context, 'Đã sao chép câu trả lời');
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: MarkdownBody(
+                        data: answer!,
+                        selectable: true,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          // Ranked Citation Cards with Snippets
+          if (hits.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Text(
+              queryController.text.trim().isEmpty ? 'Gần đây' : 'Kết quả',
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: cs.onSurfaceVariant,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 220),
+              child: ListView.separated(
+                shrinkWrap: true,
+                itemCount: hits.length,
+                separatorBuilder: (_, __) => const SizedBox(height: 6),
+                itemBuilder: (_, idx) {
+                  final hit = hits[idx];
+                  final title = hit.note.title.trim().isEmpty
+                      ? 'Không có tiêu đề'
+                      : hit.note.title;
+                  final pct = (hit.normalizedScore * 100).round();
+                  return Material(
+                    color: cs.surfaceContainerHighest.withValues(alpha: 0.35),
+                    borderRadius: BorderRadius.circular(14),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (_) => QuillEditorScreen(note: hit.note)),
+                        );
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(Icons.article_outlined, size: 18, color: cs.primary),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.bodyMedium?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                      if (queryController.text.trim().isNotEmpty)
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                          decoration: BoxDecoration(
+                                            color: cs.primaryContainer.withValues(alpha: 0.75),
+                                            borderRadius: BorderRadius.circular(10),
+                                          ),
+                                          child: Text(
+                                            '$pct%',
+                                            style: theme.textTheme.labelSmall?.copyWith(
+                                              color: cs.onPrimaryContainer,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  if (hit.snippet.isNotEmpty) ...[
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      hit.snippet,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ] else if (queryController.text.trim().isNotEmpty && !searching) ...[
+            const SizedBox(height: 14),
+            Center(
+              child: Text(
+                'Không tìm thấy ghi chú phù hợp với "${queryController.text.trim()}".',
+                style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+              ),
+            ),
+          ],
+        ],
+      );
+    }
+
+    if (isWide) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final cs = Theme.of(ctx).colorScheme;
+            return Dialog(
+              backgroundColor: cs.surfaceContainerLow,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
+                side: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.35)),
+              ),
+              insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 640),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+                  child: SingleChildScrollView(
+                    child: buildRagContent(ctx, setSheetState),
+                  ),
+                ),
+              ),
+            );
+          },
         ),
-      ),
-    );
+      );
+    } else {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setSheetState) => SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                12,
+                16,
+                MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: SingleChildScrollView(
+                child: buildRagContent(ctx, setSheetState),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    queryController.dispose();
   }
 
   Future<void> _sendMessage() async {
@@ -547,6 +860,7 @@ class _GeminiScreenState extends State<GeminiScreen> {
 
   @override
   void dispose() {
+    _speechService.cancel();
     _authService.removeListener(_handleAuthChange);
     _scrollController.removeListener(_scrollListener);
     _textController.dispose();
@@ -555,6 +869,49 @@ class _GeminiScreenState extends State<GeminiScreen> {
     _mentionOverlay?.remove();
     _mentionOverlay = null;
     super.dispose();
+  }
+
+  Future<void> _toggleVoiceInput() async {
+    if (_isListening) {
+      final linuxTranscript = await _speechService.stopListening();
+      if (!mounted) return;
+      setState(() => _isListening = false);
+      if (linuxTranscript != null && linuxTranscript.trim().isNotEmpty) {
+        final sep = _voiceBaseText.trim().isEmpty ? '' : ' ';
+        final updated = '${_voiceBaseText.trim()}$sep${linuxTranscript.trim()}';
+        _textController.text = updated;
+        _textController.selection = TextSelection.fromPosition(
+          TextPosition(offset: updated.length),
+        );
+      }
+      return;
+    }
+
+    _voiceBaseText = _textController.text;
+    setState(() => _isListening = true);
+
+    final err = await _speechService.startListening(
+      onResult: (words, isFinal) {
+        if (!mounted) return;
+        final trimmed = words.trim();
+        if (trimmed.isNotEmpty) {
+          final sep = _voiceBaseText.trim().isEmpty ? '' : ' ';
+          final updated = '${_voiceBaseText.trim()}$sep$trimmed';
+          _textController.text = updated;
+          _textController.selection = TextSelection.fromPosition(
+            TextPosition(offset: updated.length),
+          );
+        }
+        if (isFinal) {
+          setState(() => _isListening = false);
+        }
+      },
+    );
+
+    if (err != null && mounted) {
+      setState(() => _isListening = false);
+      AppSnackBar.error(context, err);
+    }
   }
 
   // === @ Mention Handling ===
@@ -1285,11 +1642,15 @@ class _GeminiScreenState extends State<GeminiScreen> {
                               color: theme.colorScheme.primary.withOpacity(0.5),
                             ),
                             const SizedBox(height: 16),
-                            Text(
-                              'Bắt đầu ${_getModeName(_selectedMode).toLowerCase()} với Inkveil AI',
-                              style: TextStyle(
-                                fontSize: 18,
-                                color: theme.colorScheme.onSurfaceVariant,
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 20),
+                              child: Text(
+                                'Bắt đầu ${_getModeName(_selectedMode).toLowerCase()} với Inkveil AI',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
                               ),
                             ),
                           ],
@@ -1508,36 +1869,71 @@ class _GeminiScreenState extends State<GeminiScreen> {
                         tooltip: 'Thêm ảnh',
                       ),
                       
-                      // Text Input
+                      // Text Input with Voice Mic inside pill
                       Expanded(
                         child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          constraints: const BoxConstraints(minHeight: 44),
+                          padding: const EdgeInsets.fromLTRB(16, 2, 4, 2),
                           decoration: BoxDecoration(
-                            color: theme.colorScheme.surfaceVariant,
+                            color: theme.colorScheme.surfaceContainerHighest,
                             borderRadius: BorderRadius.circular(24),
+                            border: _isListening
+                                ? Border.all(
+                                    color: Colors.redAccent.withValues(alpha: 0.7),
+                                    width: 1.2,
+                                  )
+                                : null,
                           ),
-                          child: TextField(
-                            controller: _textController,
-                            focusNode: _textFocusNode,
-                            onChanged: _onTextChanged,
-                            onSubmitted: (_) => _sendMessage(),
-                            maxLines: 5,
-                            minLines: 1,
-                            decoration: InputDecoration(
-                              hintText: widget.initialNote != null
-                                  ? 'Hỏi AI về ghi chú này...'
-                                  : _selectedMode == AiMode.chat 
-                                      ? 'Nhập tin nhắn...' 
-                                      : (_selectedMode == AiMode.summary || 
-                                         _selectedMode == AiMode.noteExpert)
-                                          ? 'Nhập yêu cầu hoặc gõ @ để chọn ghi chú...'
-                                          : _selectedMode == AiMode.translate 
-                                              ? 'Nhập văn bản cần dịch sang $_targetLanguage...'
-                                              : 'Nhập yêu cầu ${_getModeName(_selectedMode).toLowerCase()}...',
-                              border: InputBorder.none,
-                              isDense: true,
-                              contentPadding: const EdgeInsets.symmetric(vertical: 10),
-                            ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: _textController,
+                                  focusNode: _textFocusNode,
+                                  onChanged: _onTextChanged,
+                                  onSubmitted: (_) => _sendMessage(),
+                                  maxLines: 5,
+                                  minLines: 1,
+                                  textAlignVertical: TextAlignVertical.center,
+                                  decoration: InputDecoration(
+                                    hintText: _isListening
+                                        ? 'Đang nghe... hãy nói'
+                                        : widget.initialNote != null
+                                            ? 'Hỏi AI về ghi chú này...'
+                                            : _selectedMode == AiMode.chat 
+                                                ? 'Nhập tin nhắn...' 
+                                                : (_selectedMode == AiMode.summary || 
+                                                   _selectedMode == AiMode.noteExpert)
+                                                    ? 'Nhập yêu cầu hoặc gõ @ để chọn ghi chú...'
+                                                    : _selectedMode == AiMode.translate 
+                                                        ? 'Nhập văn bản cần dịch sang $_targetLanguage...'
+                                                        : 'Nhập yêu cầu ${_getModeName(_selectedMode).toLowerCase()}...',
+                                    border: InputBorder.none,
+                                    isDense: true,
+                                    contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              SizedBox(
+                                width: 36,
+                                height: 36,
+                                child: IconButton(
+                                  onPressed: _toggleVoiceInput,
+                                  tooltip: _isListening ? 'Dừng ghi âm' : 'Nói để nhập',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(),
+                                  icon: Icon(
+                                    _isListening ? Icons.stop_rounded : Icons.mic_none_rounded,
+                                    color: _isListening
+                                        ? Colors.redAccent
+                                        : theme.colorScheme.onSurfaceVariant,
+                                    size: 20,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),

@@ -97,6 +97,27 @@ class AuthService extends ChangeNotifier {
           return false;
         }
         final u = result['user'] as Map<String, dynamic>;
+
+        // Seamless Zero-Knowledge multi-device E2EE key sync:
+        // If server has a wrapped master key, unwrap & install automatically.
+        // If not yet uploaded (legacy account), wrap local key & upload silently.
+        final serverWrappedKey = u['encrypted_master_key'] as String?;
+        try {
+          if (serverWrappedKey != null && serverWrappedKey.isNotEmpty) {
+            await _encryptionService.unwrapAndInstallMasterKeyWithPassword(
+              password,
+              serverWrappedKey,
+            );
+            print('✅ Auto-synced E2EE master key from cloud');
+          } else {
+            final wrapped = await _encryptionService.wrapMasterKeyWithPassword(password);
+            await _workerClient.uploadKeyBundle(wrapped);
+            print('✅ Uploaded wrapped E2EE master key for multi-device sync');
+          }
+        } catch (e) {
+          print('⚠️ E2EE key sync warning: $e');
+        }
+
         final user = User(
           id: u['id'].toString(),
           username: u['username'].toString(),
@@ -159,7 +180,17 @@ class AuthService extends ChangeNotifier {
       print('📝 Registering user: $username');
 
       if (_workerClient.isConfigured) {
-        final result = await _workerClient.register(username: username, password: password);
+        String? wrappedMasterKey;
+        try {
+          wrappedMasterKey = await _encryptionService.wrapMasterKeyWithPassword(password);
+        } catch (e) {
+          print('⚠️ Could not wrap master key during register: $e');
+        }
+        final result = await _workerClient.register(
+          username: username,
+          password: password,
+          encryptedMasterKey: wrappedMasterKey,
+        );
         if (result == null || result['user'] == null) {
           print('❌ Worker register failed');
           return false;
@@ -304,6 +335,38 @@ class AuthService extends ChangeNotifier {
     } catch (e) {
       print('❌ Logout error: $e');
     }
+  }
+
+  /// Changes the account password and atomically re-wraps the E2EE master key.
+  Future<bool> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    if (!_workerClient.isConfigured) {
+      _workerClient.lastAuthError = 'Chưa cấu hình máy chủ đồng bộ.';
+      return false;
+    }
+    try {
+      final rewrappedKey = await _encryptionService.wrapMasterKeyWithPassword(newPassword);
+      return await _workerClient.changePassword(
+        currentPassword: currentPassword,
+        newPassword: newPassword,
+        encryptedMasterKey: rewrappedKey,
+      );
+    } catch (e) {
+      _workerClient.lastAuthError = 'Lỗi đổi mật khẩu: $e';
+      return false;
+    }
+  }
+
+  /// Deletes the user's cloud account + notes on Worker and wipes local session/data.
+  Future<bool> deleteAccount({String? password}) async {
+    if (_workerClient.isConfigured) {
+      final ok = await _workerClient.deleteAccount(password: password);
+      if (!ok) return false;
+    }
+    await logout(deleteData: true);
+    return true;
   }
 
   bool get isLoggedIn => _currentUser != null;

@@ -13,11 +13,13 @@ import '../services/duplicate_detector.dart';
 import '../services/encryption_service.dart';
 import '../services/local_database_service.dart';
 import '../services/math_notes_parser.dart';
+import '../services/meeting_recorder_service.dart';
+import '../services/smart_sync_scheduler.dart';
+import '../services/speech_service.dart';
 import '../services/sync_service.dart';
 import '../services/wiki_link_parser.dart';
 import '../theme/m3e_tokens.dart';
 import '../widgets/app_snackbar.dart';
-import '../widgets/gemini_companion_overlay.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/quill_table_embed.dart';
 import '../widgets/time_machine_sheet.dart';
@@ -44,6 +46,14 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   final SyncService _syncService = SyncService();
   final AiService _aiService = AiService();
   final LocalDatabaseService _localDb = LocalDatabaseService();
+  final SpeechService _speechService = SpeechService();
+  final MeetingRecorderService _meetingRecorder = MeetingRecorderService();
+  late final SmartSyncScheduler _smartSync;
+  bool _isDictating = false;
+  int _dictationAnchorOffset = 0;
+  int _dictationInsertedLen = 0;
+  String _dictationCurrentText = '';
+  Timer? _dictationTypewriterTimer;
 
   late TextEditingController _titleController;
   late QuillController _quillController;
@@ -97,6 +107,29 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
     _loadContent();
     _loadLinksContext();
+
+    _smartSync = SmartSyncScheduler(
+      onSync: (reason) async {
+        final snapshot = _buildNoteSnapshot();
+        if (snapshot == null) return false;
+        final result = await _syncService.saveNote(
+          snapshot,
+          isNew: _noteId == null,
+          waitForSync: false,
+          syncToCloud: true,
+        );
+        if (result.success && result.id != null) {
+          _noteId = result.id;
+        }
+        return result.isSynced;
+      },
+    );
+    if (widget.note != null) {
+      _smartSync.markSynced(
+        title: widget.note!.title,
+        content: widget.note!.content,
+      );
+    }
 
     _titleController.addListener(_onTextChanged);
     _docChangesSub =
@@ -212,20 +245,18 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     if (_exitSyncTriggered) return;
     _autoSaveTimer?.cancel();
     _tableGuard.flushActiveTable();
-    if (!_hasChanges) return;
     final snapshot = _buildNoteSnapshot();
     if (snapshot == null) return;
     _exitSyncTriggered = true;
-    final isNew = _noteId == null;
     final callback = widget.onSavedInWorkspace;
-    _syncService
-        .saveNote(snapshot, isNew: isNew, waitForSync: true)
-        .then((result) {
-      if (result.success && result.id != null) {
-        _noteId = result.id;
-      }
-      callback?.call();
-    }).catchError((e) {
+    _smartSync
+        .flushNow(
+          title: snapshot.title,
+          content: snapshot.content,
+          isExit: true,
+        )
+        .then((_) => callback?.call())
+        .catchError((e) {
       debugPrint('Auto-sync on exit failed: $e');
     });
   }
@@ -516,7 +547,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
   @override
   void dispose() {
+    _dictationTypewriterTimer?.cancel();
+    _speechService.cancel();
     _flushAndSyncOnExit();
+    _smartSync.dispose();
     _autoSaveTimer?.cancel();
     _docChangesSub?.cancel();
     _removeSelectionOverlay();
@@ -558,10 +592,24 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         noteToSave,
         isNew: isNew,
         waitForSync: isManual,
+        syncToCloud: isManual,
       );
 
       if (result.success && result.id != null) {
         _noteId = result.id;
+      }
+
+      if (isManual && result.isSynced) {
+        _smartSync.markSynced(
+          title: noteToSave.title,
+          content: noteToSave.content,
+        );
+      } else if (!isManual) {
+        // Adaptive smart cloud sync based on edit delta, idle pause, and max dirty age
+        _smartSync.notifyLocalSaved(
+          title: noteToSave.title,
+          content: noteToSave.content,
+        );
       }
 
       if (mounted) {
@@ -876,16 +924,28 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       },
       child: Scaffold(
       appBar: AppBar(
-        title: Row(
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(_isEditing ? 'Chỉnh sửa' : 'Ghi chú'),
-            const SizedBox(width: 10),
-            if (_isSaving)
+            Text(
+              _isEditing ? 'Chỉnh sửa' : 'Ghi chú',
+              overflow: TextOverflow.ellipsis,
+            ),
+            if (_isDictating)
+              const Text(
+                '● Đang nghe...',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Colors.redAccent,
+                  fontWeight: FontWeight.w600,
+                ),
+              )
+            else if (_isSaving)
               Text(
                 'Đang lưu...',
                 style: TextStyle(
-                  fontSize: 12,
+                  fontSize: 11,
                   color: colorScheme.onSurfaceVariant,
                   fontWeight: FontWeight.w400,
                 ),
@@ -894,7 +954,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               Text(
                 'Chưa lưu',
                 style: TextStyle(
-                  fontSize: 12,
+                  fontSize: 11,
                   color: colorScheme.onSurfaceVariant,
                   fontWeight: FontWeight.w400,
                 ),
@@ -903,7 +963,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               Text(
                 'Đã tự lưu',
                 style: TextStyle(
-                  fontSize: 12,
+                  fontSize: 11,
                   color: M3ETokens.vaultSafeEmerald,
                   fontWeight: FontWeight.w500,
                 ),
@@ -911,6 +971,14 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: _isDictating ? 'Dừng & chèn chữ' : 'Đọc thành chữ',
+            icon: Icon(
+              _isDictating ? Icons.stop_circle_rounded : Icons.mic_none_rounded,
+              color: _isDictating ? Colors.redAccent : null,
+            ),
+            onPressed: _toggleDictation,
+          ),
           if (!_aiBlocked)
             IconButton(
               tooltip: 'Trợ lý AI',
@@ -918,7 +986,14 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 _isCompanionOpen ? Icons.auto_awesome : Icons.auto_awesome_outlined,
                 color: _isCompanionOpen ? M3ETokens.aiIndigo : null,
               ),
-              onPressed: () => setState(() => _isCompanionOpen = !_isCompanionOpen),
+              onPressed: () {
+                final isWide = MediaQuery.of(context).size.width >= 900;
+                if (isWide) {
+                  setState(() => _isCompanionOpen = !_isCompanionOpen);
+                } else {
+                  _openMobileAiChatSheet();
+                }
+              },
             ),
           PopupMenuButton<String>(
             tooltip: 'Tùy chọn ghi chú',
@@ -1102,6 +1177,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                         ),
                       ),
                     if (_liveMathResult != null) _buildMathBanner(colorScheme),
+                    _buildMeetingBanner(colorScheme),
                     if (_isCompanionOpen) _buildActionRibbon(colorScheme),
                     Expanded(
                       key: _editorAreaKey,
@@ -1147,11 +1223,11 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                                   ),
                                 ],
                                 contextMenuBuilder: _buildUnifiedContextMenu,
-                                padding: EdgeInsets.fromLTRB(
+                                padding: const EdgeInsets.fromLTRB(
                                   18,
                                   8,
                                   18,
-                                  (_isCompanionOpen && !isWide) ? 204 : 108,
+                                  108,
                                 ),
                                 placeholder:
                                     'Bắt đầu viết... (/ lệnh nhanh, [[ nối note, = tính toán)',
@@ -1170,7 +1246,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                   curve: M3ETokens.springCurve,
                   left: 14,
                   right: 14,
-                  bottom: (!isWide && _isCompanionOpen && !_aiBlocked) ? 138 : 14,
+                  bottom: 14,
                   child: SafeArea(
                       top: false,
                       child: Material(
@@ -1219,23 +1295,6 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                       ),
                     ),
                   ),
-                if (!isWide && _isCompanionOpen && !_aiBlocked)
-                  GeminiCompanionOverlay(
-                    currentContent: _quillController.document.toPlainText(),
-                    currentTitle: _titleController.text,
-                    isOpen: _isCompanionOpen,
-                    onToggle: () => setState(() => _isCompanionOpen = !_isCompanionOpen),
-                    onTranscriptReady: (text) {
-                      final idx = _quillController.selection.baseOffset
-                          .clamp(0, _quillController.document.length - 1);
-                      _quillController.document.insert(idx, '$text ');
-                      _quillController.updateSelection(
-                        TextSelection.collapsed(offset: idx + text.length + 1),
-                        ChangeSource.local,
-                      );
-                      setState(() => _hasChanges = true);
-                    },
-                  ),
               ],
             ),
           ),
@@ -1249,12 +1308,28 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 ),
                 child: Column(
                   children: [
-                    ListTile(
-                      leading: const Icon(Icons.auto_awesome, color: M3ETokens.aiIndigo),
-                      title: const Text('AI Companion (Split-View)', style: TextStyle(fontWeight: FontWeight.w600)),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.close),
-                        onPressed: () => setState(() => _isCompanionOpen = false),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.auto_awesome, color: M3ETokens.aiIndigo),
+                          const SizedBox(width: 12),
+                          const Expanded(
+                            child: Text(
+                              'AI Companion (Split-View)',
+                              style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Đóng',
+                            icon: const Icon(Icons.close),
+                            padding: EdgeInsets.zero,
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                            onPressed: () => setState(() => _isCompanionOpen = false),
+                          ),
+                        ],
                       ),
                     ),
                     const Divider(height: 1),
@@ -1273,6 +1348,309 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         ],
       ),
       ),
+    );
+  }
+
+  void _openMobileAiChatSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        return SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.86,
+          child: Column(
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.symmetric(vertical: 10),
+                  decoration: BoxDecoration(
+                    color: cs.outlineVariant.withValues(alpha: 0.7),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: GeminiScreen(
+                  initialNote: {
+                    'title': _titleController.text,
+                    'content': _quillController.document.toPlainText(),
+                  },
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// Replaces only the changed suffix at [_dictationAnchorOffset] so live
+  /// speech streams straight into the cursor with zero flicker.
+  void _applyLiveDictationText(String rawText, {bool finalize = false}) {
+    final docLen = _quillController.document.length;
+    final maxIdx = docLen > 0 ? docLen - 1 : 0;
+
+    final base = _dictationAnchorOffset.clamp(0, maxIdx);
+    final oldLen = _dictationInsertedLen.clamp(0, maxIdx - base);
+
+    final cleaned = rawText.trimLeft();
+    final nextText = finalize && cleaned.trimRight().isNotEmpty
+        ? '${cleaned.trimRight()} '
+        : cleaned;
+
+    // Find common prefix to minimize Quill delta churn / flicker
+    var prefix = 0;
+    final minLen =
+        _dictationCurrentText.length < nextText.length
+            ? _dictationCurrentText.length
+            : nextText.length;
+    while (prefix < minLen &&
+        _dictationCurrentText.codeUnitAt(prefix) ==
+            nextText.codeUnitAt(prefix)) {
+      prefix++;
+    }
+
+    final deleteStart = (base + prefix).clamp(0, maxIdx);
+    final deleteLen = (oldLen - prefix).clamp(0, maxIdx - deleteStart);
+    final insertPart = nextText.substring(prefix);
+
+    if (deleteLen > 0 || insertPart.isNotEmpty) {
+      _quillController.replaceText(
+        deleteStart,
+        deleteLen,
+        insertPart,
+        TextSelection.collapsed(offset: base + nextText.length),
+      );
+      _hasChanges = true;
+    }
+
+    _dictationAnchorOffset = base;
+    _dictationCurrentText = finalize ? '' : nextText;
+    _dictationInsertedLen = finalize ? 0 : nextText.length;
+  }
+
+  /// Streams final transcript word-by-word at the cursor so offline STT
+  /// (e.g. Linux Vosk) feels just as natural as real-time dictation.
+  void _streamDictationAtCursor(String finalTranscript) {
+    _dictationTypewriterTimer?.cancel();
+    final words = finalTranscript
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .toList();
+    if (words.isEmpty) return;
+
+    var idx = 0;
+    final buffer = StringBuffer();
+    _dictationTypewriterTimer =
+        Timer.periodic(const Duration(milliseconds: 35), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (idx < words.length) {
+        if (idx > 0) buffer.write(' ');
+        buffer.write(words[idx]);
+        idx++;
+        _applyLiveDictationText(
+          buffer.toString(),
+          finalize: idx >= words.length,
+        );
+      } else {
+        timer.cancel();
+      }
+    });
+  }
+
+  Future<void> _toggleDictation() async {
+    if (_isDictating) {
+      final alreadyStreamed = _dictationCurrentText.isNotEmpty;
+      final linuxTranscript = await _speechService.stopListening();
+      if (!mounted) return;
+      setState(() => _isDictating = false);
+
+      if (!alreadyStreamed &&
+          linuxTranscript != null &&
+          linuxTranscript.trim().isNotEmpty &&
+          _dictationCurrentText.isEmpty) {
+        // Non-streaming fallback backend returns full transcript on stop
+        _streamDictationAtCursor(linuxTranscript);
+      } else if (_dictationCurrentText.trim().isNotEmpty) {
+        // Commit trailing space cleanly if live stream didn't finalize yet
+        _applyLiveDictationText(_dictationCurrentText, finalize: true);
+      }
+      return;
+    }
+
+    // Cancel any previous unfinished typewriter stream cleanly
+    _dictationTypewriterTimer?.cancel();
+
+    // Anchor strictly at the current cursor position
+    final docLen = _quillController.document.length;
+    final maxIdx = docLen > 0 ? docLen - 1 : 0;
+    final sel = _quillController.selection;
+    final startOffset = sel.isValid ? sel.start.clamp(0, maxIdx) : maxIdx;
+    final selLen = sel.isValid ? (sel.end - sel.start).clamp(0, maxIdx - startOffset) : 0;
+    if (selLen > 0) {
+      // Replace selected text cleanly, just like typing with keyboard
+      _quillController.replaceText(
+        startOffset,
+        selLen,
+        '',
+        TextSelection.collapsed(offset: startOffset),
+      );
+    }
+
+    _dictationAnchorOffset = startOffset;
+    _dictationInsertedLen = 0;
+    _dictationCurrentText = '';
+
+    setState(() => _isDictating = true);
+
+    final err = await _speechService.startListening(
+      onResult: (words, isFinal) {
+        if (!mounted) return;
+        _applyLiveDictationText(words, finalize: isFinal);
+        if (isFinal) {
+          setState(() => _isDictating = false);
+        }
+      },
+    );
+
+    if (err != null && mounted) {
+      setState(() => _isDictating = false);
+      AppSnackBar.error(context, err);
+    }
+  }
+
+  Future<void> _toggleMeetingRecording() async {
+    if (_meetingRecorder.isRecording.value) {
+      final result = await _meetingRecorder.stopAndTranscribe(language: 'vi');
+      if (!mounted) return;
+      if (result.success && result.transcript.isNotEmpty) {
+        final dur = MeetingRecorderService.formatDuration(result.duration);
+        final block = '\nBiên bản ghi âm ($dur):\n${result.transcript}\n';
+        final docLen = _quillController.document.length;
+        final maxIdx = docLen > 0 ? docLen - 1 : 0;
+        final idx = _quillController.selection.isValid
+            ? _quillController.selection.baseOffset.clamp(0, maxIdx)
+            : maxIdx;
+        _quillController.replaceText(
+          idx,
+          0,
+          block,
+          TextSelection.collapsed(offset: idx + block.length),
+        );
+        setState(() => _hasChanges = true);
+        AppSnackBar.success(
+          context,
+          result.audioBackupPath != null
+              ? 'Đã chép lời xong & lưu bản ghi âm dự phòng cục bộ'
+              : 'Đã chép lời cuộc họp xong',
+        );
+      } else if (result.error != null) {
+        AppSnackBar.error(context, result.error!);
+      } else {
+        AppSnackBar.info(context, 'Không nhận diện được lời thoại nào');
+      }
+      return;
+    }
+
+    final err = await _meetingRecorder.startMeetingRecording();
+    if (err != null && mounted) {
+      AppSnackBar.error(context, err);
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Widget _buildMeetingBanner(ColorScheme colorScheme) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _meetingRecorder.isRecording,
+      builder: (context, recording, _) {
+        return ValueListenableBuilder<bool>(
+          valueListenable: _meetingRecorder.isTranscribing,
+          builder: (context, transcribing, _) {
+            if (!recording && !transcribing) return const SizedBox.shrink();
+            return Container(
+              margin: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: recording
+                    ? Colors.redAccent.withValues(alpha: 0.12)
+                    : colorScheme.primaryContainer.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: recording
+                      ? Colors.redAccent.withValues(alpha: 0.35)
+                      : colorScheme.primary.withValues(alpha: 0.25),
+                ),
+              ),
+              child: Row(
+                children: [
+                  if (recording) ...[
+                    const Icon(Icons.fiber_manual_record, size: 12, color: Colors.redAccent),
+                    const SizedBox(width: 8),
+                    ValueListenableBuilder<Duration>(
+                      valueListenable: _meetingRecorder.elapsed,
+                      builder: (_, dur, __) => Text(
+                        'Đang ghi họp ${MeetingRecorderService.formatDuration(dur)}',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.redAccent,
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: () async {
+                        await _meetingRecorder.cancelRecording();
+                        if (mounted) setState(() {});
+                      },
+                      style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                      child: const Text('Hủy'),
+                    ),
+                    const SizedBox(width: 4),
+                    FilledButton.icon(
+                      onPressed: _toggleMeetingRecording,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.redAccent,
+                        foregroundColor: Colors.white,
+                        shape: const StadiumBorder(),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      icon: const Icon(Icons.stop_rounded, size: 16),
+                      label: const Text('Dừng & chép lời', style: TextStyle(fontSize: 12)),
+                    ),
+                  ] else ...[
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Text(
+                        'Đang chuyển lời thoại cuộc họp offline...',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -1411,6 +1789,29 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               visualDensity: VisualDensity.compact,
               onPressed: _showInsertTableDialog,
             ),
+            if (Platform.isLinux) ...[
+              const SizedBox(width: 8),
+              ActionChip(
+                avatar: Icon(
+                  _meetingRecorder.isRecording.value
+                      ? Icons.stop_circle_rounded
+                      : Icons.record_voice_over_outlined,
+                  size: 15,
+                  color: _meetingRecorder.isRecording.value ? Colors.redAccent : null,
+                ),
+                label: Text(
+                  _meetingRecorder.isRecording.value ? 'Dừng họp' : 'Ghi họp',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                backgroundColor: _meetingRecorder.isRecording.value
+                    ? Colors.redAccent.withValues(alpha: 0.14)
+                    : chipBg,
+                side: BorderSide.none,
+                shape: const StadiumBorder(),
+                visualDensity: VisualDensity.compact,
+                onPressed: _toggleMeetingRecording,
+              ),
+            ],
             if (!_aiBlocked) ...[
               const SizedBox(width: 8),
               ActionChip(
