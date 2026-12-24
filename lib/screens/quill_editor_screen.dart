@@ -1454,18 +1454,38 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                     ),
                     Expanded(
                       child: ClipRect(
-                        child: _companionTabIndex == 0
-                            ? LiveIndexPanel(
-                                service: _liveIndexService,
-                                onJumpToOffset: _jumpToEditorOffset,
-                                onInsertTodo: _insertTodoFromIndex,
-                              )
-                            : GeminiScreen(
-                                initialNote: {
-                                  'title': _titleController.text,
-                                  'content': _quillController.document.toPlainText(),
-                                },
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            IgnorePointer(
+                              ignoring: _companionTabIndex != 0,
+                              child: AnimatedOpacity(
+                                opacity: _companionTabIndex == 0 ? 1.0 : 0.0,
+                                duration: const Duration(milliseconds: 140),
+                                curve: Curves.easeOut,
+                                child: LiveIndexPanel(
+                                  service: _liveIndexService,
+                                  onJumpToOffset: _jumpToEditorOffset,
+                                  onInsertTodo: _insertTodoFromIndex,
+                                ),
                               ),
+                            ),
+                            IgnorePointer(
+                              ignoring: _companionTabIndex != 1,
+                              child: AnimatedOpacity(
+                                opacity: _companionTabIndex == 1 ? 1.0 : 0.0,
+                                duration: const Duration(milliseconds: 140),
+                                curve: Curves.easeOut,
+                                child: GeminiScreen(
+                                  initialNote: {
+                                    'title': _titleController.text,
+                                    'content': _quillController.document.toPlainText(),
+                                  },
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ],
@@ -1478,44 +1498,57 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     );
   }
 
-  Widget _buildCompanionTabSwitcher(ColorScheme cs) {
+  Widget _buildCompanionTabSwitcher(
+    ColorScheme cs, {
+    int? selectedIndex,
+    ValueChanged<int>? onChanged,
+    double verticalPadding = 7,
+  }) {
+    final activeIdx = selectedIndex ?? _companionTabIndex;
+    const animDuration = Duration(milliseconds: 260);
+    const animCurve = Curves.easeOutCubic;
+
     Widget tab(int idx, String label, IconData icon) {
-      final selected = _companionTabIndex == idx;
+      final selected = activeIdx == idx;
+      final targetColor = selected ? cs.onPrimaryContainer : cs.onSurfaceVariant;
       return Expanded(
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: () => setState(() => _companionTabIndex = idx),
-          child: AnimatedContainer(
-            duration: M3ETokens.springDuration,
-            curve: Curves.easeOutCubic,
-            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 10),
-            decoration: BoxDecoration(
-              color: selected ? cs.primaryContainer : Colors.transparent,
-              borderRadius: BorderRadius.circular(
-                selected ? M3ETokens.chipSelectedRadius : M3ETokens.chipPillRadius,
-              ),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  icon,
-                  size: 14,
-                  color: selected ? cs.onPrimaryContainer : cs.onSurfaceVariant,
-                ),
-                const SizedBox(width: 5),
-                Flexible(
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: selected ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+          onTap: () {
+            if (activeIdx == idx) return;
+            if (onChanged != null) {
+              onChanged(idx);
+            } else {
+              setState(() => _companionTabIndex = idx);
+            }
+          },
+          child: Padding(
+            padding: EdgeInsets.symmetric(vertical: verticalPadding, horizontal: 10),
+            child: TweenAnimationBuilder<Color?>(
+              tween: ColorTween(end: targetColor),
+              duration: animDuration,
+              curve: animCurve,
+              builder: (context, color, _) {
+                final c = color ?? targetColor;
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(icon, size: 14, color: c),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                          color: c,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
+                  ],
+                );
+              },
             ),
           ),
         ),
@@ -1528,10 +1561,31 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
         borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
       ),
-      child: Row(
+      child: Stack(
         children: [
-          tab(0, 'Mục lục', Icons.subject_rounded),
-          tab(1, 'Chat', Icons.chat_bubble_outline_rounded),
+          Positioned.fill(
+            child: AnimatedAlign(
+              alignment: activeIdx == 0 ? Alignment.centerLeft : Alignment.centerRight,
+              duration: animDuration,
+              curve: animCurve,
+              child: FractionallySizedBox(
+                widthFactor: 0.5,
+                heightFactor: 1.0,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer,
+                    borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Row(
+            children: [
+              tab(0, 'Mục lục', Icons.subject_rounded),
+              tab(1, 'Chat', Icons.chat_bubble_outline_rounded),
+            ],
+          ),
         ],
       ),
     );
@@ -1604,23 +1658,12 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                     ),
                   ),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                    child: SegmentedButton<int>(
-                      segments: const [
-                        ButtonSegment(
-                          value: 0,
-                          icon: Icon(Icons.inventory_2_outlined, size: 15),
-                          label: Text('Chỉ mục'),
-                        ),
-                        ButtonSegment(
-                          value: 1,
-                          icon: Icon(Icons.chat_bubble_outline_rounded, size: 15),
-                          label: Text('Chat AI'),
-                        ),
-                      ],
-                      selected: {sheetTab},
-                      onSelectionChanged: (sel) =>
-                          setSheetState(() => sheetTab = sel.first),
+                    padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+                    child: _buildCompanionTabSwitcher(
+                      cs,
+                      selectedIndex: sheetTab,
+                      onChanged: (idx) => setSheetState(() => sheetTab = idx),
+                      verticalPadding: 9,
                     ),
                   ),
                   const Divider(height: 1),

@@ -5,8 +5,10 @@ import 'archive_screen.dart';
 import 'settings_screen.dart';
 import 'gemini_screen.dart';
 import '../providers/theme_provider.dart';
+import '../services/update_service.dart';
 import '../theme/m3e_tokens.dart';
 import '../widgets/inkveil_ai_mark.dart';
+import '../widgets/update_dialog.dart';
 
 class MainNavigationScreen extends StatefulWidget {
   final ThemeProvider themeProvider;
@@ -20,6 +22,24 @@ class MainNavigationScreen extends StatefulWidget {
 class _MainNavigationScreenState extends State<MainNavigationScreen> {
   int _selectedIndex = 0;
   bool _isRailExtended = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _silentCheckForUpdates();
+    });
+  }
+
+  Future<void> _silentCheckForUpdates() async {
+    try {
+      final info = await UpdateService().checkForUpdate(force: false);
+      if (!mounted || info == null) return;
+      await UpdateDialog.show(context, info);
+    } catch (_) {
+      // Silent on startup when offline or rate-limited.
+    }
+  }
 
   void _onItemTapped(int index) {
     setState(() {

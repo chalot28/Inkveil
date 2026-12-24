@@ -9,11 +9,13 @@ import '../services/auth_service.dart';
 import '../services/encryption_service.dart';
 import '../services/screen_security_service.dart';
 import '../services/sync_service.dart';
+import '../services/update_service.dart';
 import '../services/worker_api_client.dart';
 import '../theme/m3e_tokens.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/inkveil_ai_mark.dart';
 import '../widgets/m3e_loading_indicator.dart';
+import '../widgets/update_dialog.dart';
 import 'archive_screen.dart';
 import 'login_screen.dart';
 import 'vpn_settings_screen.dart';
@@ -32,6 +34,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final AiService _aiService = AiService();
   final AuthService _authService = AuthService();
   final WorkerApiClient _workerClient = WorkerApiClient();
+  final UpdateService _updateService = UpdateService();
+
+  bool _isCheckingUpdate = false;
 
   User? _currentUser;
   bool _isSyncing = false;
@@ -226,17 +231,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           _buildSectionLabel(theme, cs, 'Bảo mật & AI'),
           _buildSecurityAndAiSurface(theme, cs),
+          const SizedBox(height: 20),
+
+          _buildSectionLabel(theme, cs, 'Cập nhật phần mềm'),
+          _buildUpdateSurface(theme, cs),
           const SizedBox(height: 24),
 
           Center(
             child: Text(
-              'Inkveil • v1.1.0',
+              'Inkveil • v${UpdateService.currentVersion}',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: cs.onSurfaceVariant.withValues(alpha: 0.65),
               ),
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _handleCheckForUpdate() async {
+    if (_isCheckingUpdate) return;
+    setState(() => _isCheckingUpdate = true);
+    try {
+      final info = await _updateService.checkForUpdate(force: true);
+      if (!mounted) return;
+      if (info == null) {
+        AppSnackBar.success(
+          context,
+          'Bạn đang dùng phiên bản mới nhất (v${UpdateService.currentVersion}).',
+        );
+      } else {
+        await UpdateDialog.show(context, info);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      AppSnackBar.error(
+        context,
+        e.toString().replaceFirst('Bad state: ', ''),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isCheckingUpdate = false);
+      }
+    }
+  }
+
+  Widget _buildUpdateSurface(ThemeData theme, ColorScheme cs) {
+    return Container(
+      decoration: _surfaceDecoration(cs),
+      child: ListTile(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
+        ),
+        leading: Icon(Icons.system_update_rounded, color: cs.primary),
+        title: const Text('Kiểm tra cập nhật'),
+        subtitle: Text('Phiên bản hiện tại: v${UpdateService.currentVersion}'),
+        trailing: _isCheckingUpdate
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.chevron_right_rounded),
+        onTap: _isCheckingUpdate ? null : _handleCheckForUpdate,
       ),
     );
   }

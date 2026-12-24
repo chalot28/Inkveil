@@ -1988,12 +1988,13 @@ class _GeminiScreenState extends State<GeminiScreen> {
                                   onSubmitted: (_) => _sendMessage(),
                                   maxLines: 5,
                                   minLines: 1,
+                                  style: const TextStyle(fontSize: 13.5),
                                   textAlignVertical: TextAlignVertical.center,
                                   decoration: InputDecoration(
                                     hintText: _isListening
                                         ? 'Đang nghe... hãy nói'
                                         : widget.initialNote != null
-                                            ? 'Hỏi AI về ghi chú này...'
+                                            ? 'Hỏi về ghi chú...'
                                             : _selectedMode == AiMode.chat 
                                                 ? 'Nhập tin nhắn...' 
                                                 : (_selectedMode == AiMode.summary || 
@@ -2002,6 +2003,12 @@ class _GeminiScreenState extends State<GeminiScreen> {
                                                     : _selectedMode == AiMode.translate 
                                                         ? 'Nhập văn bản cần dịch sang $_targetLanguage...'
                                                         : 'Nhập yêu cầu ${_getModeName(_selectedMode).toLowerCase()}...',
+                                    hintMaxLines: 1,
+                                    hintStyle: TextStyle(
+                                      fontSize: 13.5,
+                                      color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.78),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                     border: InputBorder.none,
                                     isDense: true,
                                     contentPadding: const EdgeInsets.symmetric(vertical: 10),
