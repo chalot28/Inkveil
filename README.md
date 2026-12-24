@@ -25,7 +25,7 @@
 - **Math, Sketch & Handwriting** — Evaluate inline math expressions ending in `=` (including Vietnamese shorthand like `2.2tr + 800k =`), draw on a freehand **Sketch Canvas** with automatic shape snapping ("Draw & Hold"), and convert handwriting to text offline.
 - **100% Offline Voice & Meeting Notes** — Dictate offline using **Vosk** or **Sherpa-ONNX**, or record and transcribe meetings completely offline with **Whisper**.
 - **Planning & Live Indexing** — Real-time **Live Index Panel** turns long notes and meetings into structured outlines, chapters, and extracted action items. Filter by **All / To-dos / Outline / Chapters**, jump straight to any section, and insert extracted tasks as interactive checklists with one tap.
-- **Smart AI Companion (Optional)** — Chat, summarize, translate, solve problems, generate action checklists, and run note tools with built-in AI support (AI provider authentication is being transitioned to a new managed mechanism).
+- **Smart AI Companion (Optional)** — Chat, summarize, translate, solve problems, generate action checklists, and run note tools with optional AI assistance.
 - **Built-In Privacy & Veil Keep** — Store passwords and sensitive entries inside **Veil Keep**, an isolated, biometric/PIN-protected space that **never leaves your device** and is **never visible to AI**. Protected by screenshot blocking, automatic blur on focus loss, and a 30-second clipboard auto-clear.
 - **No Lock-In, No Forced Sign-In** — Use Inkveil completely offline without creating an account. Export your regular notes anytime to standard Markdown (`.md`) inside a `.zip` archive (ready for Obsidian or VS Code).
 
@@ -54,8 +54,6 @@
 flutter pub get
 flutter run
 ```
-
-> AI features are optional and will use the upcoming managed AI access mechanism (no manual API key setup required).
 
 ---
 

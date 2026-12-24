@@ -128,7 +128,7 @@ Stores only sensitive credentials and keys:
 - Main notes master key (`safe_note_v2_master_key`)
 - Dedicated Veil Keep master key (`inkveil_vault_dedicated_master_key_v2`)
 - Salted PBKDF2 Veil Keep fallback PIN hash (`inkveil_vault_pin_v1`)
-- AI credentials (currently backed by `FlutterSecureStorage`; transitioning away from manual API key entry)
+- AI credentials (stored exclusively in `FlutterSecureStorage`, never plaintext SQLite)
 
 ---
 
@@ -209,7 +209,7 @@ Files: `lib/services/vault_service.dart`, `lib/services/vault_pin_service.dart`,
 ## 9. AI Suite: Modes, Agent Tools, RAG & Hierarchical Live Indexer
 
 ### 9.1 AI Service & Modes (`lib/services/ai_service.dart`)
-- Providers: **Gemini** and **Groq** (manual API key entry is being replaced by a new access mechanism; credentials are never stored in plaintext SQLite).
+- Providers: **Gemini** and **Groq** (credentials are never stored in plaintext SQLite).
 - Modes (`AiMode`): `chat`, `solve`, `solveAdvanced`, `summary`, `noteExpert`, `translate`, `companion`, `suggest`.
 
 ### 9.2 AI Agent Tool Harness (`lib/services/ai_agent_tools.dart`)
