@@ -9,7 +9,7 @@
 1. [Architecture Overview](#1-architecture-overview)
 2. [Cryptography & Compression Pipeline](#2-cryptography--compression-pipeline)
 3. [Local Data Storage & Schemas](#3-local-data-storage--schemas)
-4. [Vault Isolation & Fail-Closed Security](#4-vault-isolation--fail-closed-security)
+4. [Veil Keep Isolation & Fail-Closed Security](#4-veil-keep-isolation--fail-closed-security)
 5. [Screen Security, Privacy Shield & Clipboard Guard](#5-screen-security-privacy-shield--clipboard-guard)
 6. [Rich Text Editor, Embedded Tables & Templates](#6-rich-text-editor-embedded-tables--templates)
 7. [Knowledge Engine (Wiki-Links, Graph, Smart Folders, Duplicates)](#7-knowledge-engine)
@@ -50,8 +50,8 @@ Screens & Overlays (lib/screens/, lib/widgets/)
 
 **Core design invariants:**
 - **Zero-Knowledge local storage:** Plaintext keys never touch SQLite or SharedPreferences.
-- **Fail-closed Vault:** Every Vault method enforces `_requireUnlocked()` and throws `VaultLockedException` when locked.
-- **Unified data-isolation gate:** `AiContextFilter` and `SyncPolicy` prevent Vault/locked/trashed data from leaking into AI, RAG, Knowledge Graph, Duplicate Detector, Export, or cloud sync.
+- **Fail-closed Veil Keep:** Every `VaultService` method enforces `_requireUnlocked()` and throws `VaultLockedException` when locked.
+- **Unified data-isolation gate:** `AiContextFilter` and `SyncPolicy` prevent Veil Keep / locked / trashed data from leaking into AI, RAG, Knowledge Graph, Duplicate Detector, Export, or cloud sync.
 - **Off-UI-thread heavy work:** PBKDF2 key derivation and Sherpa-ONNX decoding run in dedicated Dart isolates.
 
 ---
@@ -114,25 +114,25 @@ Engine: `sqflite` (Android/iOS) / `sqflite_common_ffi` (Windows/Linux/macOS)
 | `chat_history` | AI messages (`ON DELETE CASCADE`) | `id`, `session_id`, `role`, `message`, `timestamp`, `model_used`, `image_path`, `user_id` |
 | `ai_settings` | Non-secret AI preferences | `key`, `value`, `user_id` (composite PK) |
 
-### 3.2 Isolated Vault Database (`vault.db`)
+### 3.2 Isolated Veil Keep Database (`vault.db`)
 File: `lib/services/vault_service.dart`
 
 | Table | Purpose | Key Columns |
 | :--- | :--- | :--- |
-| `vault_items` | Encrypted vault entries | `id`, `title`, `username`, `password`, `notes`, `created_at`, `updated_at`, `user_id` |
+| `vault_items` | Encrypted Veil Keep entries | `id`, `title`, `username`, `password`, `notes`, `created_at`, `updated_at`, `user_id` |
 
-Every field (`title`, `username`, `password`, `notes`) is individually encrypted with the Vault's dedicated 256-bit key before insertion.
+Every field (`title`, `username`, `password`, `notes`) is individually encrypted with Veil Keep's dedicated 256-bit key before insertion.
 
 ### 3.3 OS Secure Storage (`flutter_secure_storage`)
 Stores only sensitive credentials and keys:
 - Main notes master key (`safe_note_v2_master_key`)
-- Dedicated Vault master key (`inkveil_vault_dedicated_master_key_v2`)
-- Salted PBKDF2 Vault fallback PIN hash (`inkveil_vault_pin_v1`)
-- AI provider API keys (`gemini_api_key`, `groq_api_key`)
+- Dedicated Veil Keep master key (`inkveil_vault_dedicated_master_key_v2`)
+- Salted PBKDF2 Veil Keep fallback PIN hash (`inkveil_vault_pin_v1`)
+- AI credentials (currently backed by `FlutterSecureStorage`; transitioning away from manual API key entry)
 
 ---
 
-## 4. Vault Isolation & Fail-Closed Security
+## 4. Veil Keep Isolation & Fail-Closed Security
 
 Files: `lib/services/vault_service.dart`, `lib/services/vault_pin_service.dart`, `lib/services/biometric_service.dart`, `lib/services/sync_policy.dart`, `lib/services/ai_context_filter.dart`
 
@@ -149,7 +149,7 @@ Files: `lib/services/vault_service.dart`, `lib/services/vault_pin_service.dart`,
 ## 5. Screen Security, Privacy Shield & Clipboard Guard
 
 - **`ScreenSecurityService`** (`lib/services/screen_security_service.dart`)  
-  Activates when either user preference "Block all screenshots" is ON **or** the Vault is unlocked:
+  Activates when either user preference "Block all screenshots" is ON **or** Veil Keep is unlocked:
   - **Android / iOS:** `screen_protector` (`FLAG_SECURE` / secure window layer).
   - **Windows:** `MethodChannel('inkveil/screen_security')` → `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`.
   - **macOS:** `MethodChannel('inkveil/screen_security')` → `NSWindow.sharingType = .none`.
@@ -157,7 +157,7 @@ Files: `lib/services/vault_service.dart`, `lib/services/vault_pin_service.dart`,
 - **`PrivacyShieldOverlay`** (`lib/widgets/privacy_shield_overlay.dart`)  
   Banking-style blur overlay activated immediately on lifecycle loss of focus (`inactive`, `hidden`, `paused`). On Linux, additionally subscribes to GTK `notify::is-active`, `focus-out-event`, and `leave-notify-event` (under strict protection) so moving the pointer off-window obscures content before capture.
 - **`ClipboardGuard`** (`lib/services/clipboard_guard.dart`)  
-  Schedules a cancellable `Timer` (default `30s`) that overwrites the clipboard with an empty string after copying sensitive Vault fields.
+  Schedules a cancellable `Timer` (default `30s`) that overwrites the clipboard with an empty string after copying sensitive Veil Keep fields.
 
 ---
 
@@ -182,10 +182,10 @@ Files: `lib/services/vault_service.dart`, `lib/services/vault_pin_service.dart`,
   - Builds a graph containing two edge types: `GraphEdgeKind.wikiLink` and `GraphEdgeKind.sharedTag`.
   - Filtered through `AiContextFilter` before node/edge construction. Rendered interactively with `graphview`.
 - **Smart Folders (`lib/services/smart_folder_engine.dart`):**
-  - Pure filter engine supporting `SmartFilterKind`: `all`, `pinned`, `favorites`, `hasLinks`, `vault`, and `byTag(tag)`.
+  - Pure filter engine supporting `SmartFilterKind`: `all`, `pinned`, `favorites`, `hasLinks`, `vault` (Veil Keep), and `byTag(tag)`.
 - **Duplicate Detector (`lib/services/duplicate_detector.dart`):**
   - Unicode-aware tokenization (`[^\p{L}\p{N}\s]+`, token length >= 2).
-  - Computes **Jaccard similarity** against existing notes while excluding Vault, locked, and trashed notes.
+  - Computes **Jaccard similarity** against existing notes while excluding Veil Keep, locked, and trashed notes.
 - **Background Cleanup (`lib/services/cleanup_service.dart`):**
   - Automatically purges soft-deleted notes older than `30` days (configurable via `days`).
 
@@ -209,7 +209,7 @@ Files: `lib/services/vault_service.dart`, `lib/services/vault_pin_service.dart`,
 ## 9. AI Suite: Modes, Agent Tools, RAG & Hierarchical Live Indexer
 
 ### 9.1 AI Service & Modes (`lib/services/ai_service.dart`)
-- Providers: **Gemini** and **Groq** (API keys loaded from `FlutterSecureStorage`).
+- Providers: **Gemini** and **Groq** (manual API key entry is being replaced by a new access mechanism; credentials are never stored in plaintext SQLite).
 - Modes (`AiMode`): `chat`, `solve`, `solveAdvanced`, `summary`, `noteExpert`, `translate`, `companion`, `suggest`.
 
 ### 9.2 AI Agent Tool Harness (`lib/services/ai_agent_tools.dart`)
@@ -224,14 +224,21 @@ Sandboxed function-calling definitions and pure executors (all read/search opera
 - Chunks unlocked, non-vault notes into `RagChunk` records (`noteId`, `title`, `text`, `termFreq`, `tokenCount`).
 - Computes relevance scores normalized relative to the top match (`0.0 -> 1.0`).
 
-### 9.4 Hierarchical Live Indexer (`lib/services/live_index_service.dart`)
-Designed to minimize token spend during long writing sessions and live meeting dictation:
-- **Tier-0 local chunking + FNV-1a hash cache:** Unchanged boxes cost `0` tokens.
+### 9.4 Hierarchical Live Indexer & Action Planning (`lib/services/live_index_service.dart`, `lib/widgets/live_index_panel.dart`)
+Designed to minimize token spend while turning long writing sessions and meeting notes into structured plans and navigable indexes:
+- **Tier-0 local chunking + FNV-1a hash cache:** Unchanged boxes cost `0` tokens (`IndexBoxState.clean`).
 - **Diff threshold:** Minor edits (`< 22%` delta) never trigger re-indexing.
 - **Smart Flush:** Waits for `>= 120` dirty words + natural pause (`5s`) + cooldown (`25s`), with a `500`-word hard cap so non-stop dictation stays current.
 - **Multi-box batching:** Labels up to `6` dirty boxes in a single request (1 shared system prompt).
-- **Tier-2 super-boxes:** Aggregates `> 12` boxes into chapter maps to scale to 500k-word+ notes.
-- **Lazy retrieval:** Filters box labels locally (0 tokens) and opens only the top `3–5` relevant raw boxes.
+- **Tier-1 labeled boxes (`IndexBox`):** Stores `label`, `gist`, `tags`, `todos`, `contentHash`, and character offsets (`startOffset`, `endOffset`).
+- **Tier-2 super-boxes:** Aggregates `> 12` Tier-1 boxes into chapter maps to scale to 500k-word+ notes.
+- **Lazy retrieval:** Filters compact metadata locally (`~25–40` tokens/box) and opens only the top `3–5` relevant raw boxes.
+- **Interactive Planning UI (`LiveIndexPanel`):**
+  - Integrated into `QuillEditorScreen` with four filter modes: `all`, `todos` (`Cần làm`), `outline`, and `chapters`.
+  - Extracts action items (`IndexedTodoItem`, tracking `fromAi` source) for immediate planning.
+  - **One-tap checklist insertion** (`_insertTodoFromIndex`) inserts any extracted to-do directly into the note as a checklist line.
+  - **Jump-to-offset navigation** (`onJumpToOffset`) scrolls straight to the corresponding passage in the editor.
+  - Paired with the inline AI **To-do** editor action to convert freeform text into structured checklists.
 
 ---
 
@@ -281,7 +288,7 @@ File: `lib/theme/m3e_tokens.dart`
 - **Surfaces:** OLED dark (`#0D0F14` / `#161A23` / `#1E2430`) and light (`#F7F8FC` / `#FFFFFF` / `#EEF1F8`).
 - **Semantic Accents:**
   - AI Assistant: Indigo (`#6366F1`) → Violet (`#8B5CF6`) gradient.
-  - Vault State: Emerald (`#10B981`, locked/safe) and Amber (`#F59E0B`, unlocked).
+  - Veil Keep State: Emerald (`#10B981`, locked/safe) and Amber (`#F59E0B`, unlocked).
 - Typography via `google_fonts`, motion via `flutter_animate`, custom loading indicator (`m3e_loading_indicator.dart`).
 
 ---
@@ -337,7 +344,7 @@ flutter analyze
 
 Test suites (`test/`, 25 files) cover:
 - Cryptography & key storage (`security_crypto_test.dart`, `encryption_integration_test.dart`, `payload_codec_test.dart`)
-- Vault & AI isolation (`vault_pin_service_test.dart`, `vault_strict_isolation_test.dart`, `note_vault_ai_isolation_test.dart`)
+- Veil Keep & AI isolation (`vault_pin_service_test.dart`, `vault_strict_isolation_test.dart`, `note_vault_ai_isolation_test.dart`)
 - Knowledge & editor engines (`engines_test.dart`, `v2_advanced_engines_test.dart`, `quill_table_embed_test.dart`, `shape_recognizer_test.dart`, `handwriting_service_test.dart`)
 - AI, RAG & scheduler (`ai_agent_harness_test.dart`, `rag_index_service_test.dart`, `smart_sync_scheduler_test.dart`)
 - Speech & meeting recorder (`speech_service_test.dart`, `vosk_ffi_smoke_test.dart`, `sherpa_ffi_smoke_test.dart`, `meeting_recorder_service_test.dart`)
