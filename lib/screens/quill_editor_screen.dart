@@ -11,6 +11,7 @@ import '../models/note_template.dart';
 import '../services/ai_service.dart';
 import '../services/duplicate_detector.dart';
 import '../services/encryption_service.dart';
+import '../services/live_index_service.dart';
 import '../services/local_database_service.dart';
 import '../services/math_notes_parser.dart';
 import '../services/meeting_recorder_service.dart';
@@ -21,6 +22,8 @@ import '../services/wiki_link_parser.dart';
 import '../theme/m3e_tokens.dart';
 import '../widgets/ai_processing_overlay.dart';
 import '../widgets/app_snackbar.dart';
+import '../widgets/inkveil_ai_mark.dart';
+import '../widgets/live_index_panel.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/quill_table_embed.dart';
 import '../widgets/time_machine_sheet.dart';
@@ -31,12 +34,14 @@ class QuillEditorScreen extends StatefulWidget {
   final Note? note;
   final bool embedded;
   final VoidCallback? onSavedInWorkspace;
+  final ValueChanged<Note>? onNoteSaved;
 
   const QuillEditorScreen({
     super.key,
     this.note,
     this.embedded = false,
     this.onSavedInWorkspace,
+    this.onNoteSaved,
   });
 
   @override
@@ -49,6 +54,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   final LocalDatabaseService _localDb = LocalDatabaseService();
   final SpeechService _speechService = SpeechService();
   final MeetingRecorderService _meetingRecorder = MeetingRecorderService();
+  final LiveIndexService _liveIndexService = LiveIndexService();
+  int _companionTabIndex = 0; // 0: Chỉ mục sống, 1: Chat AI
   late final SmartSyncScheduler _smartSync;
   bool _isDictating = false;
   int _dictationAnchorOffset = 0;
@@ -56,6 +63,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   String _dictationCurrentText = '';
   Timer? _dictationTypewriterTimer;
   Timer? _dictationThrottleTimer;
+  Timer? _dictationIndexTimer;
   String? _pendingDictationText;
   Timer? _mathDebounceTimer;
   Timer? _duplicateDebounceTimer;
@@ -63,6 +71,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   late TextEditingController _titleController;
   late QuillController _quillController;
   final FocusNode _editorFocusNode = FocusNode();
+  final ScrollController _editorScrollController = ScrollController();
   final TableInteractionGuard _tableGuard = TableInteractionGuard();
 
   bool _isSaving = false;
@@ -112,6 +121,11 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
     _loadContent();
     _loadLinksContext();
+    _liveIndexService.attachNote(
+      noteId: _noteId?.toString(),
+      initialText: _quillController.document.toPlainText(),
+      aiBlocked: _aiBlocked,
+    );
 
     _smartSync = SmartSyncScheduler(
       onSync: (reason) async {
@@ -202,6 +216,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _mathDebounceTimer = Timer(const Duration(milliseconds: 180), () {
       if (mounted && !_isDictating) _evaluateCurrentLineMath();
     });
+
+    if (!_aiBlocked) {
+      _liveIndexService.onContentChanged(_quillController.document.toPlainText());
+    }
 
     if (!_aiBlocked && _allNotes.isNotEmpty) {
       _duplicateDebounceTimer?.cancel();
@@ -569,10 +587,12 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   void dispose() {
     _dictationTypewriterTimer?.cancel();
     _dictationThrottleTimer?.cancel();
+    _dictationIndexTimer?.cancel();
     _mathDebounceTimer?.cancel();
     _duplicateDebounceTimer?.cancel();
     _speechService.cancel();
     _flushAndSyncOnExit();
+    _liveIndexService.dispose();
     _smartSync.dispose();
     _autoSaveTimer?.cancel();
     _docChangesSub?.cancel();
@@ -581,6 +601,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _quillController.removeListener(_onSelectionChanged);
     _quillController.dispose();
     _editorFocusNode.dispose();
+    _editorScrollController.dispose();
     _tableGuard.dispose();
     super.dispose();
   }
@@ -642,9 +663,12 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
             _hasChanges = false;
           }
         });
+        if (result.success) {
+          widget.onNoteSaved?.call(noteToSave.copyWith(id: _noteId));
+          widget.onSavedInWorkspace?.call();
+        }
         if (isManual) {
           AppSnackBar.success(context, 'Đã lưu & mã hóa XChaCha20');
-          widget.onSavedInWorkspace?.call();
         }
       }
     } catch (e) {
@@ -994,36 +1018,74 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: _isDictating ? 'Dừng & chèn chữ' : 'Đọc thành chữ',
-            icon: Icon(
-              _isDictating ? Icons.stop_circle_rounded : Icons.mic_none_rounded,
-              color: _isDictating ? Colors.redAccent : null,
-            ),
-            onPressed: _toggleDictation,
-          ),
-          if (!_aiBlocked)
-            IconButton(
-              tooltip: 'Trợ lý AI',
-              icon: Icon(
-                _isCompanionOpen ? Icons.auto_awesome : Icons.auto_awesome_outlined,
-                color: _isCompanionOpen ? M3ETokens.aiIndigo : null,
-              ),
-              onPressed: () {
-                final isWide = MediaQuery.of(context).size.width >= 900;
-                if (isWide) {
-                  setState(() => _isCompanionOpen = !_isCompanionOpen);
-                } else {
-                  _openMobileAiChatSheet();
-                }
-              },
-            ),
+          _isDictating
+              ? IconButton.filledTonal(
+                  tooltip: 'Dừng & chèn chữ',
+                  style: IconButton.styleFrom(
+                    backgroundColor: colorScheme.errorContainer,
+                    foregroundColor: colorScheme.onErrorContainer,
+                  ),
+                  icon: const Icon(Icons.stop_rounded, size: 20),
+                  onPressed: _toggleDictation,
+                )
+              : IconButton(
+                  tooltip: 'Đọc thành chữ',
+                  icon: Icon(
+                    Icons.mic_none_rounded,
+                    size: 21,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  onPressed: _toggleDictation,
+                ),
+          if (!_aiBlocked) ...[
+            const SizedBox(width: 2),
+            _isCompanionOpen
+                ? IconButton.filledTonal(
+                    tooltip: 'Đóng trợ lý',
+                    style: IconButton.styleFrom(
+                      backgroundColor: colorScheme.primaryContainer,
+                      foregroundColor: colorScheme.onPrimaryContainer,
+                    ),
+                    icon: InkveilAiMark(
+                      size: 26,
+                      color: colorScheme.onPrimaryContainer,
+                    ),
+                    onPressed: () {
+                      final isWide = MediaQuery.of(context).size.width >= 900;
+                      if (isWide) {
+                        setState(() => _isCompanionOpen = !_isCompanionOpen);
+                      } else {
+                        _openMobileAiChatSheet();
+                      }
+                    },
+                  )
+                : IconButton(
+                    tooltip: 'Mở trợ lý',
+                    icon: InkveilAiMark(
+                      size: 26,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                    onPressed: () {
+                      final isWide = MediaQuery.of(context).size.width >= 900;
+                      if (isWide) {
+                        setState(() => _isCompanionOpen = !_isCompanionOpen);
+                      } else {
+                        _openMobileAiChatSheet();
+                      }
+                    },
+                  ),
+          ],
+          const SizedBox(width: 2),
           PopupMenuButton<String>(
             tooltip: 'Tùy chọn ghi chú',
             icon: Icon(
-              (_isVault || _isLocked) ? Icons.shield : Icons.more_vert,
-              color: (_isVault || _isLocked) ? M3ETokens.vaultSafeEmerald : null,
+              (_isVault || _isLocked) ? Icons.shield_outlined : Icons.more_vert_rounded,
+              size: 21,
+              color: (_isVault || _isLocked)
+                  ? M3ETokens.vaultSafeEmerald
+                  : colorScheme.onSurfaceVariant,
             ),
+            padding: const EdgeInsets.only(right: 4),
             onSelected: (value) {
               switch (value) {
                 case 'pin':
@@ -1089,12 +1151,15 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 ),
               ),
               if (!_aiBlocked)
-                const PopupMenuItem(
+                PopupMenuItem(
                   value: 'autotag',
                   child: ListTile(
                     dense: true,
-                    leading: Icon(Icons.auto_awesome_outlined),
-                    title: Text('Tự gắn thẻ bằng AI'),
+                    leading: InkveilAiMark(
+                      size: 24,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                    title: const Text('Tự gắn thẻ bằng AI'),
                   ),
                 ),
               const PopupMenuItem(
@@ -1228,6 +1293,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                             return QuillEditor.basic(
                               controller: _quillController,
                               focusNode: _editorFocusNode,
+                              scrollController: _editorScrollController,
                               config: QuillEditorConfig(
                                 showCursor: !tableFocused,
                                 paintCursorAboveText: true,
@@ -1250,7 +1316,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                                   18,
                                   8,
                                   18,
-                                  108,
+                                  28,
                                 ),
                                 placeholder:
                                     'Bắt đầu viết... (/ lệnh nhanh, [[ nối note, = tính toán)',
@@ -1261,6 +1327,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                       ),
                     ),
                     if (_backlinks.isNotEmpty) _buildBacklinksFooter(colorScheme),
+                    // Keep editor content and backlinks strictly above the floating toolbar dock.
+                    const SizedBox(height: 74),
                   ],
                 ),
                 // AI / Dictation / Offline Transcription translucent veil overlay
@@ -1358,36 +1426,46 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 child: Column(
                   children: [
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
+                      padding: const EdgeInsets.fromLTRB(14, 10, 6, 8),
                       child: Row(
                         children: [
-                          const Icon(Icons.auto_awesome, color: M3ETokens.aiIndigo),
-                          const SizedBox(width: 12),
-                          const Expanded(
-                            child: Text(
-                              'AI Companion (Split-View)',
-                              style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                          Expanded(
+                            child: _buildCompanionTabSwitcher(colorScheme),
                           ),
+                          const SizedBox(width: 4),
                           IconButton(
                             tooltip: 'Đóng',
-                            icon: const Icon(Icons.close),
+                            icon: Icon(
+                              Icons.close_rounded,
+                              size: 19,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
                             padding: EdgeInsets.zero,
                             visualDensity: VisualDensity.compact,
-                            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                             onPressed: () => setState(() => _isCompanionOpen = false),
                           ),
                         ],
                       ),
                     ),
-                    const Divider(height: 1),
+                    Divider(
+                      height: 1,
+                      color: colorScheme.outlineVariant.withValues(alpha: 0.22),
+                    ),
                     Expanded(
-                      child: GeminiScreen(
-                        initialNote: {
-                          'title': _titleController.text,
-                          'content': _quillController.document.toPlainText(),
-                        },
+                      child: ClipRect(
+                        child: _companionTabIndex == 0
+                            ? LiveIndexPanel(
+                                service: _liveIndexService,
+                                onJumpToOffset: _jumpToEditorOffset,
+                                onInsertTodo: _insertTodoFromIndex,
+                              )
+                            : GeminiScreen(
+                                initialNote: {
+                                  'title': _titleController.text,
+                                  'content': _quillController.document.toPlainText(),
+                                },
+                              ),
                       ),
                     ),
                   ],
@@ -1400,7 +1478,104 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     );
   }
 
+  Widget _buildCompanionTabSwitcher(ColorScheme cs) {
+    Widget tab(int idx, String label, IconData icon) {
+      final selected = _companionTabIndex == idx;
+      return Expanded(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => setState(() => _companionTabIndex = idx),
+          child: AnimatedContainer(
+            duration: M3ETokens.springDuration,
+            curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 10),
+            decoration: BoxDecoration(
+              color: selected ? cs.primaryContainer : Colors.transparent,
+              borderRadius: BorderRadius.circular(
+                selected ? M3ETokens.chipSelectedRadius : M3ETokens.chipPillRadius,
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  icon,
+                  size: 14,
+                  color: selected ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+      ),
+      child: Row(
+        children: [
+          tab(0, 'Mục lục', Icons.subject_rounded),
+          tab(1, 'Chat', Icons.chat_bubble_outline_rounded),
+        ],
+      ),
+    );
+  }
+
+  /// Jumps directly to an original passage in the editor (0-token local navigation).
+  void _jumpToEditorOffset(int startOffset, int endOffset) {
+    final docLen = _quillController.document.length;
+    if (docLen <= 0) return;
+    final maxIdx = docLen - 1;
+    final safeStart = startOffset.clamp(0, maxIdx);
+    final safeEnd = endOffset.clamp(safeStart, maxIdx);
+    // Highlight briefly so the user visually spots the original passage
+    final highlightEnd = safeEnd > safeStart
+        ? (safeStart + 160).clamp(safeStart, safeEnd)
+        : safeStart;
+    _editorFocusNode.requestFocus();
+    _quillController.updateSelection(
+      TextSelection(baseOffset: safeStart, extentOffset: highlightEnd),
+      ChangeSource.local,
+    );
+  }
+
+  /// Inserts an extracted action item straight into the note as a checklist line.
+  void _insertTodoFromIndex(String todoText) {
+    final clean = todoText.trim();
+    if (clean.isEmpty) return;
+    final docLen = _quillController.document.length;
+    final insertAt = docLen > 0 ? docLen - 1 : 0;
+    final prefix = insertAt > 0 ? '\n' : '';
+    final line = '$prefix- [ ] $clean';
+    _quillController.document.insert(insertAt, line);
+    _quillController.updateSelection(
+      TextSelection.collapsed(offset: insertAt + line.length),
+      ChangeSource.local,
+    );
+    _markDirty();
+    if (mounted) {
+      AppSnackBar.success(context, 'Đã chèn việc cần làm vào ghi chú');
+    }
+  }
+
   void _openMobileAiChatSheet() {
+    var sheetTab = _companionTabIndex;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1411,31 +1586,68 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       ),
       builder: (ctx) {
         final cs = Theme.of(ctx).colorScheme;
-        return SizedBox(
-          height: MediaQuery.of(ctx).size.height * 0.86,
-          child: Column(
-            children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  margin: const EdgeInsets.symmetric(vertical: 10),
-                  decoration: BoxDecoration(
-                    color: cs.outlineVariant.withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(2),
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return SizedBox(
+              height: MediaQuery.of(ctx).size.height * 0.86,
+              child: Column(
+                children: [
+                  Center(
+                    child: Container(
+                      width: 36,
+                      height: 4,
+                      margin: const EdgeInsets.only(top: 10, bottom: 8),
+                      decoration: BoxDecoration(
+                        color: cs.outlineVariant.withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
                   ),
-                ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: SegmentedButton<int>(
+                      segments: const [
+                        ButtonSegment(
+                          value: 0,
+                          icon: Icon(Icons.inventory_2_outlined, size: 15),
+                          label: Text('Chỉ mục'),
+                        ),
+                        ButtonSegment(
+                          value: 1,
+                          icon: Icon(Icons.chat_bubble_outline_rounded, size: 15),
+                          label: Text('Chat AI'),
+                        ),
+                      ],
+                      selected: {sheetTab},
+                      onSelectionChanged: (sel) =>
+                          setSheetState(() => sheetTab = sel.first),
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  Expanded(
+                    child: sheetTab == 0
+                        ? LiveIndexPanel(
+                            service: _liveIndexService,
+                            onJumpToOffset: (s, e) {
+                              Navigator.pop(ctx);
+                              _jumpToEditorOffset(s, e);
+                            },
+                            onInsertTodo: (todo) {
+                              _insertTodoFromIndex(todo);
+                              Navigator.pop(ctx);
+                            },
+                          )
+                        : GeminiScreen(
+                            initialNote: {
+                              'title': _titleController.text,
+                              'content': _quillController.document.toPlainText(),
+                            },
+                          ),
+                  ),
+                ],
               ),
-              Expanded(
-                child: GeminiScreen(
-                  initialNote: {
-                    'title': _titleController.text,
-                    'content': _quillController.document.toPlainText(),
-                  },
-                ),
-              ),
-            ],
-          ),
+            );
+          },
         );
       },
     );
@@ -1511,6 +1723,46 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _dictationAnchorOffset = base;
     _dictationCurrentText = finalize ? '' : nextText;
     _dictationInsertedLen = finalize ? 0 : nextText.length;
+
+    // Follow the bottom smoothly without competing animations when dictating at end.
+    final updatedDocLen = _quillController.document.length;
+    final isNearEnd = (updatedDocLen - 1) - (base + nextText.length) <= 4;
+    if (isNearEnd && (insertPart.isNotEmpty || finalize)) {
+      _scrollEditorToBottomForDictation();
+    }
+
+    // Feed live index throttled during dictation so Smart Flush can index while speaking!
+    if (!_aiBlocked) {
+      if (finalize) {
+        _dictationIndexTimer?.cancel();
+        _dictationIndexTimer = null;
+        _liveIndexService.onContentChanged(_quillController.document.toPlainText());
+      } else if (_dictationIndexTimer?.isActive != true) {
+        _dictationIndexTimer = Timer(const Duration(milliseconds: 1500), () {
+          if (!mounted || _aiBlocked) return;
+          _liveIndexService.onContentChanged(_quillController.document.toPlainText());
+        });
+      }
+    }
+  }
+
+  bool _scrollToBottomScheduled = false;
+
+  void _scrollEditorToBottomForDictation() {
+    if (_scrollToBottomScheduled) return;
+    _scrollToBottomScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollToBottomScheduled = false;
+      if (!mounted || !_editorScrollController.hasClients) return;
+      final pos = _editorScrollController.position;
+      if (pos.maxScrollExtent <= 0) return;
+      final gap = pos.maxScrollExtent - pos.pixels;
+      // Use jumpTo (no competing animateTo fighting Quill's own cursor scroll)
+      // and only follow when text grows slightly past the current bottom.
+      if (gap > 2 && gap < 420) {
+        _editorScrollController.jumpTo(pos.maxScrollExtent);
+      }
+    });
   }
 
   /// Streams final transcript word-by-word at the cursor so offline STT
@@ -1763,7 +2015,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
             if (!_aiBlocked) ...[
               const SizedBox(width: 6),
               ActionChip(
-                avatar: const Icon(Icons.auto_awesome, size: 15, color: M3ETokens.aiIndigo),
+                avatar: InkveilAiMark(
+                  size: 16,
+                  color: colorScheme.primary,
+                ),
                 label: const Text('Auto-Tag', style: TextStyle(fontSize: 12)),
                 onPressed: _isAiProcessing ? null : _autoTagWithAi,
                 visualDensity: VisualDensity.compact,

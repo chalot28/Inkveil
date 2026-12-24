@@ -19,9 +19,9 @@ import '../services/sync_service.dart';
 import '../services/wiki_link_parser.dart';
 import '../theme/m3e_tokens.dart';
 import '../widgets/app_snackbar.dart';
+import '../widgets/inkveil_ai_mark.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/rich_text_preview.dart';
-import '../widgets/vpn_status_badge.dart';
 import 'knowledge_graph_screen.dart';
 import 'quill_editor_screen.dart';
 import 'sketch_canvas_screen.dart';
@@ -63,6 +63,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
   String _searchQuery = '';
   bool _isFabOpen = false;
   Note? _desktopSelectedNote;
+  Object _desktopEditorKey = Object();
 
   @override
   void initState() {
@@ -266,8 +267,19 @@ class _NoteListScreenState extends State<NoteListScreen> {
 
     if (!mounted) return;
     final isDesktop = MediaQuery.of(context).size.width >= 1024;
-    if (isDesktop && initialNote != null) {
-      setState(() => _desktopSelectedNote = initialNote);
+    if (isDesktop) {
+      final now = DateTime.now();
+      final desktopNote = initialNote ??
+          Note(
+            title: '',
+            content: '',
+            createdAt: now,
+            updatedAt: now,
+          );
+      setState(() {
+        _desktopSelectedNote = desktopNote;
+        _desktopEditorKey = Object();
+      });
       return;
     }
 
@@ -387,13 +399,21 @@ class _NoteListScreenState extends State<NoteListScreen> {
     final visibleNotes = _filteredNotes;
     final tags = SmartFolderEngine.collectTags(_notes);
     final isDesktop = MediaQuery.of(context).size.width >= 1024;
+    final hasUnsavedDesktopDraft =
+        isDesktop &&
+        _desktopSelectedNote != null &&
+        _desktopSelectedNote!.id == null &&
+        _searchQuery.isEmpty;
+    final sidebarNotes = hasUnsavedDesktopDraft
+        ? [_desktopSelectedNote!, ...visibleNotes]
+        : visibleNotes;
 
     final feedColumn = Column(
       children: [
         _buildHeader(colorScheme),
         _buildAiSearchBar(colorScheme),
         _buildFilterChips(colorScheme, tags),
-        Expanded(child: _buildNotesBody(visibleNotes, colorScheme)),
+        Expanded(child: _buildNotesBody(sidebarNotes, colorScheme)),
       ],
     );
 
@@ -425,10 +445,17 @@ class _NoteListScreenState extends State<NoteListScreen> {
                             ),
                           )
                         : QuillEditorScreen(
-                            key: ValueKey(_desktopSelectedNote?.id ?? _desktopSelectedNote.hashCode),
+                            key: ValueKey(_desktopEditorKey),
                             note: _desktopSelectedNote,
                             embedded: true,
-                            onSavedInWorkspace: _loadNotesAndSync,
+                            onNoteSaved: (savedNote) {
+                              if (!mounted) return;
+                              setState(() {
+                                _desktopSelectedNote = savedNote;
+                              });
+                              _reloadLocalNotes();
+                            },
+                            onSavedInWorkspace: _reloadLocalNotes,
                           ),
                   ),
                 ],
@@ -441,29 +468,36 @@ class _NoteListScreenState extends State<NoteListScreen> {
 
   Widget _buildHeader(ColorScheme colorScheme) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 14, 12, 6),
+      padding: const EdgeInsets.fromLTRB(16, 14, 10, 8),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Text('Inkveil', style: Theme.of(context).textTheme.displaySmall),
+                ColorFiltered(
+                  colorFilter: ColorFilter.mode(
+                    colorScheme.primary,
+                    BlendMode.srcIn,
+                  ),
+                  child: Image.asset(
+                    'assets/icon/inkveil_wordmark.png',
+                    height: 38,
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.high,
+                    semanticLabel: 'Inkveil',
+                  ),
+                ),
                 const SizedBox(height: 3),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      _isSyncing ? 'Đang đồng bộ...' : _getSyncTimeText(),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: colorScheme.onSurface.withValues(alpha: 0.55),
-                      ),
-                    ),
-                    const VpnStatusBadge(),
-                  ],
+                Text(
+                  _isSyncing ? 'Đang đồng bộ…' : _getSyncTimeText(),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: colorScheme.onSurfaceVariant.withValues(alpha: 0.78),
+                  ),
                 ),
               ],
             ),
@@ -471,13 +505,29 @@ class _NoteListScreenState extends State<NoteListScreen> {
           IconButton(
             tooltip: 'Đồng bộ ngay',
             onPressed: _isSyncing ? null : () => _loadNotesAndSync(force: true),
+            style: IconButton.styleFrom(
+              minimumSize: const Size(38, 38),
+              maximumSize: const Size(38, 38),
+              padding: EdgeInsets.zero,
+            ),
             icon: _isSyncing
-                ? const M3ELoadingIndicator(size: 18)
-                : const Icon(Icons.sync_rounded),
+                ? M3ELoadingIndicator(size: 18, color: colorScheme.primary)
+                : Icon(
+                    Icons.sync_rounded,
+                    size: 21,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
           ),
+          const SizedBox(width: 2),
           PopupMenuButton<String>(
             tooltip: 'Thêm tùy chọn',
-            icon: Icon(Icons.more_vert_rounded, color: colorScheme.onSurfaceVariant),
+            icon: Icon(
+              Icons.more_vert_rounded,
+              size: 21,
+              color: colorScheme.onSurfaceVariant,
+            ),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(18),
             ),
@@ -533,39 +583,79 @@ class _NoteListScreenState extends State<NoteListScreen> {
   Widget _buildAiSearchBar(ColorScheme colorScheme) {
     final activeCount = _notes.where((n) => n.deletedAt == null && !n.isVault).length;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
       child: Container(
+        height: 50,
+        padding: const EdgeInsets.only(left: 16, right: 6),
         decoration: BoxDecoration(
-          color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(999),
+          color: colorScheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+          border: Border.all(
+            color: colorScheme.outlineVariant.withValues(alpha: 0.22),
+            width: 0.8,
+          ),
         ),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            const SizedBox(width: 14),
-            Icon(Icons.search, size: 20, color: colorScheme.onSurfaceVariant),
+            Icon(
+              Icons.search_rounded,
+              size: 20,
+              color: colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 10),
             Expanded(
               child: TextField(
                 controller: _searchController,
                 onChanged: (v) => setState(() => _searchQuery = v),
+                style: TextStyle(
+                  fontSize: 14,
+                  color: colorScheme.onSurface,
+                ),
                 decoration: InputDecoration(
-                  hintText: 'Tìm trong $activeCount ghi chú...',
+                  hintText: 'Tìm trong $activeCount ghi chú…',
+                  hintStyle: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w400,
+                    color: colorScheme.onSurfaceVariant.withValues(alpha: 0.78),
+                  ),
+                  isDense: true,
                   border: InputBorder.none,
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                  contentPadding: const EdgeInsets.symmetric(vertical: 12),
                 ),
               ),
             ),
+            const SizedBox(width: 4),
             if (_searchQuery.isNotEmpty)
               IconButton(
-                icon: const Icon(Icons.close, size: 18),
+                tooltip: 'Xóa tìm kiếm',
+                icon: Icon(
+                  Icons.close_rounded,
+                  size: 19,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 onPressed: () {
                   _searchController.clear();
                   setState(() => _searchQuery = '');
                 },
               )
             else
-              IconButton(
+              IconButton.filledTonal(
                 tooltip: 'Hỏi trợ lý AI',
-                icon: const Icon(Icons.auto_awesome_outlined, size: 20, color: M3ETokens.aiIndigo),
+                style: IconButton.styleFrom(
+                  backgroundColor: colorScheme.primaryContainer.withValues(alpha: 0.85),
+                  foregroundColor: colorScheme.onPrimaryContainer,
+                  minimumSize: const Size(38, 38),
+                  maximumSize: const Size(38, 38),
+                  padding: EdgeInsets.zero,
+                  shape: const CircleBorder(),
+                ),
+                icon: InkveilAiMark(
+                  size: 22,
+                  color: colorScheme.onPrimaryContainer,
+                ),
                 onPressed: widget.onAskAi,
               ),
           ],

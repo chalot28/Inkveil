@@ -52,6 +52,9 @@ flutter:
   uses-material-design: true
   assets:
     - assets/.env
+    - assets/prompts/live_index_prompts.json
+    - assets/icon/inkveil_mark.png
+    - assets/icon/inkveil_wordmark.png
     - assets/models/vosk-model-small-vn/
     - assets/models/vosk-model-small-vn/am/
     - assets/models/vosk-model-small-vn/conf/

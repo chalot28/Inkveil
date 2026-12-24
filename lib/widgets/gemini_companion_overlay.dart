@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../services/ai_service.dart';
 import '../services/speech_service.dart';
 import '../theme/m3e_tokens.dart';
+import 'inkveil_ai_mark.dart';
 import 'm3e_loading_indicator.dart';
 
 class GeminiCompanionOverlay extends StatefulWidget {
@@ -256,7 +257,12 @@ class _GeminiCompanionOverlayState extends State<GeminiCompanionOverlay> {
   }
 
   Widget _buildCollapsedContent(ThemeData theme) {
-    return Center(child: Icon(Icons.auto_awesome, color: theme.colorScheme.onPrimaryContainer));
+    return Center(
+      child: InkveilAiMark(
+        size: 32,
+        color: theme.colorScheme.onPrimaryContainer,
+      ),
+    );
   }
 
   Widget _buildExpandedContent(ThemeData theme) {

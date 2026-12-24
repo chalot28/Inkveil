@@ -12,6 +12,7 @@ import '../services/local_database_service.dart';
 import '../services/rag_index_service.dart';
 import '../services/speech_service.dart';
 import '../widgets/app_snackbar.dart';
+import '../widgets/inkveil_ai_mark.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/typing_indicator.dart';
 import '../services/auth_service.dart';
@@ -375,7 +376,10 @@ class _GeminiScreenState extends State<GeminiScreen> {
                   color: cs.primaryContainer.withValues(alpha: 0.8),
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: Icon(Icons.auto_awesome_rounded, size: 20, color: cs.onPrimaryContainer),
+                child: InkveilAiMark(
+                  size: 26,
+                  color: cs.onPrimaryContainer,
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -1451,147 +1455,237 @@ class _GeminiScreenState extends State<GeminiScreen> {
     return Scaffold(
       key: _scaffoldKey,
       drawer: Drawer(
-        child: Column(
-          children: [
-            DrawerHeader(
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primaryContainer,
-              ),
-              child: Center(
+        backgroundColor: theme.colorScheme.surfaceContainerLow,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.horizontal(right: Radius.circular(24)),
+        ),
+        child: SafeArea(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Compact M3E header (replaces oversized legacy DrawerHeader)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 12, 8, 8),
                 child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(Icons.history_edu, size: 32, color: theme.colorScheme.onPrimaryContainer),
-                    const SizedBox(width: 12),
                     Text(
-                      'Lịch sử Chat',
-                      style: theme.textTheme.headlineSmall?.copyWith(
-                        color: theme.colorScheme.onPrimaryContainer,
-                        fontWeight: FontWeight.bold,
+                      'Lịch sử',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.onSurface,
                       ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: 'Đóng',
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 20,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.pop(context),
                     ),
                   ],
                 ),
               ),
-            ),
-            
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: FilledButton.tonalIcon(
-                onPressed: () {
-                  Navigator.pop(context); // Close drawer
-                  _createNewSession();
-                },
-                icon: const Icon(Icons.add_comment_outlined),
-                label: const Text('Cuộc trò chuyện mới'),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size.fromHeight(50),
+
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 2, 12, 12),
+                child: FilledButton.tonalIcon(
+                  onPressed: () {
+                    Navigator.pop(context); // Close drawer
+                    _createNewSession();
+                  },
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                  label: const Text(
+                    'Cuộc trò chuyện mới',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                  ),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(44),
+                    shape: const StadiumBorder(),
+                    backgroundColor: theme.colorScheme.primaryContainer,
+                    foregroundColor: theme.colorScheme.onPrimaryContainer,
+                  ),
                 ),
               ),
-            ),
-            
-            const Divider(),
-            
-            Expanded(
-              child: _sessions.isEmpty
-                  ? Center(child: Text('Chưa có lịch sử trò chuyện', style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.outline)))
-                  : ListView.builder(
-                      itemCount: _sessions.length,
-                      itemBuilder: (context, index) {
-                        final session = _sessions[index];
-                        final isSelected = session['id'] == _currentSessionId;
-                        
-                        return Dismissible(
-                          key: Key('session_${session['id']}'),
-                          direction: DismissDirection.endToStart,
-                          background: Container(
-                            alignment: Alignment.centerRight,
-                            padding: const EdgeInsets.only(right: 20),
-                            color: theme.colorScheme.errorContainer,
-                            child: Icon(Icons.delete_outline, color: theme.colorScheme.onErrorContainer),
-                          ),
-                          confirmDismiss: (direction) async {
-                            return await showDialog(
-                              context: context,
-                              builder: (context) => AlertDialog(
-                                title: const Text('Xóa cuộc trò chuyện?'),
-                                content: const Text('Bạn có chắc muốn xóa cuộc hội thoại này không?'),
-                                actions: [
-                                  TextButton(
-                                    onPressed: () => Navigator.pop(context, false),
-                                    child: const Text('Hủy'),
-                                  ),
-                                  TextButton(
-                                    onPressed: () => Navigator.pop(context, true),
-                                    child: const Text('Xóa'),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                          onDismissed: (direction) {
-                            _deleteSession(session['id']);
-                          },
-                          child: ListTile(
-                            leading: Icon(
-                              Icons.chat_bubble_outline,
-                              color: isSelected ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant,
-                            ),
-                            title: Text(
-                              session['title'] ?? 'Đoạn chat',
-                              style: TextStyle(
-                                fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                                color: isSelected ? theme.colorScheme.primary : theme.colorScheme.onSurface,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            selected: isSelected,
-                            selectedTileColor: theme.colorScheme.primaryContainer.withOpacity(0.1),
-                            onTap: () {
-                              if (!isSelected) {
-                                _switchSession(session['id']);
-                              } else {
-                                Navigator.pop(context);
-                              }
-                            },
-                            onLongPress: () {
-                              _renameSession(session['id'], session['title']);
-                            },
-                            trailing: IconButton(
-                              icon: Icon(Icons.delete_outline, 
-                                size: 20,
-                                color: theme.colorScheme.onSurfaceVariant.withOpacity(0.7),
-                              ),
-                              onPressed: () {
-                                showDialog(
-                                  context: context,
-                                  builder: (context) => AlertDialog(
-                                    title: const Text('Xóa cuộc trò chuyện?'),
-                                    content: const Text('Bạn có chắc muốn xóa cuộc hội thoại này không? Hành động này không thể hoàn tác.'),
-                                    actions: [
-                                      TextButton(
-                                        onPressed: () => Navigator.pop(context),
-                                        child: const Text('Hủy'),
-                                      ),
-                                      TextButton(
-                                        onPressed: () {
-                                          Navigator.pop(context);
-                                          _deleteSession(session['id']);
-                                        },
-                                        child: const Text('Xóa', style: TextStyle(color: Colors.red)),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                        );
-                      },
+
+              if (_sessions.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 2, 18, 6),
+                  child: Text(
+                    'Gần đây',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.72),
                     ),
-            ),
-          ],
+                  ),
+                ),
+
+              Expanded(
+                child: _sessions.isEmpty
+                    ? Center(
+                        child: Text(
+                          'Chưa có cuộc trò chuyện nào',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+                          ),
+                        ),
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(10, 0, 10, 14),
+                        itemCount: _sessions.length,
+                        itemBuilder: (context, index) {
+                          final session = _sessions[index];
+                          final isSelected = session['id'] == _currentSessionId;
+
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(14),
+                              child: Dismissible(
+                                key: Key('session_${session['id']}'),
+                                direction: DismissDirection.endToStart,
+                                background: Container(
+                                  alignment: Alignment.centerRight,
+                                  padding: const EdgeInsets.only(right: 16),
+                                  color: theme.colorScheme.errorContainer,
+                                  child: Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 19,
+                                    color: theme.colorScheme.onErrorContainer,
+                                  ),
+                                ),
+                                confirmDismiss: (direction) async {
+                                  return await showDialog(
+                                    context: context,
+                                    builder: (context) => AlertDialog(
+                                      title: const Text('Xóa cuộc trò chuyện?'),
+                                      content: const Text(
+                                        'Bạn có chắc muốn xóa cuộc hội thoại này không?',
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(context, false),
+                                          child: const Text('Hủy'),
+                                        ),
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(context, true),
+                                          child: const Text('Xóa'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                },
+                                onDismissed: (direction) {
+                                  _deleteSession(session['id']);
+                                },
+                                child: Material(
+                                  color: isSelected
+                                      ? theme.colorScheme.primaryContainer.withValues(alpha: 0.65)
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(14),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(14),
+                                    onTap: () {
+                                      if (!isSelected) {
+                                        _switchSession(session['id']);
+                                      } else {
+                                        Navigator.pop(context);
+                                      }
+                                    },
+                                    onLongPress: () {
+                                      _renameSession(session['id'], session['title']);
+                                    },
+                                    child: Padding(
+                                      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+                                      child: Row(
+                                        children: [
+                                          Icon(
+                                            isSelected
+                                                ? Icons.chat_bubble_rounded
+                                                : Icons.chat_bubble_outline_rounded,
+                                            size: 16,
+                                            color: isSelected
+                                                ? theme.colorScheme.onPrimaryContainer
+                                                : theme.colorScheme.onSurfaceVariant,
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Text(
+                                              session['title'] ?? 'Đoạn chat',
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: isSelected
+                                                    ? FontWeight.w600
+                                                    : FontWeight.w500,
+                                                color: isSelected
+                                                    ? theme.colorScheme.onPrimaryContainer
+                                                    : theme.colorScheme.onSurface,
+                                              ),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                          IconButton(
+                                            tooltip: 'Xóa',
+                                            icon: Icon(
+                                              Icons.delete_outline_rounded,
+                                              size: 17,
+                                              color: theme.colorScheme.onSurfaceVariant
+                                                  .withValues(alpha: 0.65),
+                                            ),
+                                            visualDensity: VisualDensity.compact,
+                                            padding: EdgeInsets.zero,
+                                            constraints: const BoxConstraints(
+                                              minWidth: 30,
+                                              minHeight: 30,
+                                            ),
+                                            onPressed: () {
+                                              showDialog(
+                                                context: context,
+                                                builder: (context) => AlertDialog(
+                                                  title: const Text('Xóa cuộc trò chuyện?'),
+                                                  content: const Text(
+                                                    'Bạn có chắc muốn xóa cuộc hội thoại này không? Hành động này không thể hoàn tác.',
+                                                  ),
+                                                  actions: [
+                                                    TextButton(
+                                                      onPressed: () => Navigator.pop(context),
+                                                      child: const Text('Hủy'),
+                                                    ),
+                                                    TextButton(
+                                                      onPressed: () {
+                                                        Navigator.pop(context);
+                                                        _deleteSession(session['id']);
+                                                      },
+                                                      child: Text(
+                                                        'Xóa',
+                                                        style: TextStyle(
+                                                          color: theme.colorScheme.error,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              );
+                                            },
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
       appBar: AppBar(
@@ -1636,10 +1730,9 @@ class _GeminiScreenState extends State<GeminiScreen> {
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(
-                              Icons.auto_awesome,
-                              size: 64,
-                              color: theme.colorScheme.primary.withOpacity(0.5),
+                            InkveilAiMark(
+                              size: 84,
+                              color: theme.colorScheme.primary.withValues(alpha: 0.78),
                             ),
                             const SizedBox(height: 16),
                             Padding(

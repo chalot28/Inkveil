@@ -287,6 +287,8 @@ class AiService {
     String message, {
     String systemPrompt = "",
     int maxTokens = 1024,
+    double temperature = 0.6,
+    bool jsonMode = false,
   }) async {
     final apiKey = await getGroqApiKey();
     if (apiKey == null || apiKey.isEmpty) {
@@ -296,7 +298,12 @@ class AiService {
     final activeModel = _resolvedGroqModel ?? modelLlamaGroq;
     final url = Uri.parse('https://api.groq.com/openai/v1/chat/completions');
 
-    Future<http.Response> postWithModel(String modelId) {
+    Future<http.Response> postWithModel(
+      String modelId, {
+      required bool useJsonMode,
+      bool useLowReasoning = true,
+    }) {
+      final isReasoningModel = modelId.startsWith('openai/gpt-oss');
       return http.post(
         url,
         headers: {
@@ -309,20 +316,52 @@ class AiService {
             if (systemPrompt.isNotEmpty) {"role": "system", "content": systemPrompt},
             {"role": "user", "content": message}
           ],
-          "temperature": 0.6,
+          "temperature": temperature,
           "max_tokens": maxTokens,
+          if (useJsonMode) "response_format": {"type": "json_object"},
+          if (useJsonMode && isReasoningModel && useLowReasoning)
+            "reasoning_effort": "low",
         }),
       );
     }
 
-    var response = await postWithModel(activeModel);
+    var response = await postWithModel(activeModel, useJsonMode: jsonMode);
+
+    // Graceful fallback if a model rejects reasoning_effort, response_format, or strict json validation (HTTP 400)
+    if (jsonMode && response.statusCode == 400 && response.body.contains('reasoning_effort')) {
+      response = await postWithModel(
+        activeModel,
+        useJsonMode: jsonMode,
+        useLowReasoning: false,
+      );
+    }
+    if (jsonMode &&
+        response.statusCode == 400 &&
+        (response.body.contains('response_format') ||
+            response.body.contains('json_validate_failed'))) {
+      response = await postWithModel(
+        activeModel,
+        useJsonMode: false,
+        useLowReasoning: false,
+      );
+    }
 
     // Auto-discover an active Groq model if the current one was deprecated/not found (404)
     if (response.statusCode == 404 && response.body.contains('model_not_found')) {
       final fallbackModel = await _discoverActiveGroqModel(apiKey);
       if (fallbackModel != null && fallbackModel != activeModel) {
         _resolvedGroqModel = fallbackModel;
-        response = await postWithModel(fallbackModel);
+        response = await postWithModel(fallbackModel, useJsonMode: jsonMode);
+        if (jsonMode &&
+            response.statusCode == 400 &&
+            (response.body.contains('response_format') ||
+                response.body.contains('json_validate_failed'))) {
+          response = await postWithModel(
+            fallbackModel,
+            useJsonMode: false,
+            useLowReasoning: false,
+          );
+        }
       }
     }
 

@@ -6,6 +6,7 @@ import 'settings_screen.dart';
 import 'gemini_screen.dart';
 import '../providers/theme_provider.dart';
 import '../theme/m3e_tokens.dart';
+import '../widgets/inkveil_ai_mark.dart';
 
 class MainNavigationScreen extends StatefulWidget {
   final ThemeProvider themeProvider;
@@ -80,9 +81,15 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 label: Text('Yêu thích'),
               ),
               NavigationRailDestination(
-                icon: Icon(Icons.auto_awesome_outlined),
-                selectedIcon: Icon(Icons.auto_awesome, color: M3ETokens.aiIndigo),
-                label: Text('Trợ lý'),
+                icon: InkveilAiMark(
+                  size: 28,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+                selectedIcon: InkveilAiMark(
+                  size: 29,
+                  color: colorScheme.onSecondaryContainer,
+                ),
+                label: const Text('Trợ lý'),
               ),
               const NavigationRailDestination(
                 icon: Icon(Icons.shield_outlined),
@@ -237,11 +244,16 @@ class _M3EBottomNavBar extends StatelessWidget {
                             duration: M3ETokens.springDuration,
                             curve: M3ETokens.springCurve,
                             scale: isSelected ? 1.08 : 1.0,
-                            child: Icon(
-                              isSelected ? item.selectedIcon : item.icon,
-                              size: 23,
-                              color: isSelected ? activeFg : inactiveFg,
-                            ),
+                            child: i == 2
+                                ? InkveilAiMark(
+                                    size: 28,
+                                    color: isSelected ? activeFg : inactiveFg,
+                                  )
+                                : Icon(
+                                    isSelected ? item.selectedIcon : item.icon,
+                                    size: 23,
+                                    color: isSelected ? activeFg : inactiveFg,
+                                  ),
                           ),
                         ),
                       ),

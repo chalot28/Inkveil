@@ -12,6 +12,7 @@ import '../services/sync_service.dart';
 import '../services/worker_api_client.dart';
 import '../theme/m3e_tokens.dart';
 import '../widgets/app_snackbar.dart';
+import '../widgets/inkveil_ai_mark.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import 'archive_screen.dart';
 import 'login_screen.dart';
@@ -778,9 +779,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ListTile(
             contentPadding:
                 const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
-            leading: const Icon(
-              Icons.auto_awesome_outlined,
-              color: M3ETokens.aiIndigo,
+            leading: InkveilAiMark(
+              size: 28,
+              color: cs.primary,
             ),
             title: const Text('Trí tuệ nhân tạo'),
             subtitle: const Text('Khóa API & lịch sử chat'),
