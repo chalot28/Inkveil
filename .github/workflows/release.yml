@@ -51,6 +51,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.44.8'
           channel: stable
           cache: true
 
@@ -85,6 +86,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.44.8'
           channel: stable
           cache: true
 
@@ -124,6 +126,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.44.8'
           channel: stable
           cache: true
 
@@ -144,8 +147,8 @@ jobs:
           if [ -n "$APP_SIGNING_SECRET" ]; then
             DART_DEFINES="$DART_DEFINES --dart-define=APP_SIGNING_SECRET=$APP_SIGNING_SECRET"
           fi
-          flutter build apk --release --android-skip-build-dependency-validation $DART_DEFINES
-          flutter build appbundle --release --android-skip-build-dependency-validation $DART_DEFINES
+          flutter build apk --release $DART_DEFINES
+          flutter build appbundle --release $DART_DEFINES
 
       - name: Package Android artifacts & verify contents
         run: |
@@ -194,6 +197,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.44.8'
           channel: stable
           cache: true
 
@@ -301,6 +305,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.44.8'
           channel: stable
           cache: true
 
