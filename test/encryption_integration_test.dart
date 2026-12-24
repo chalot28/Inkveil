@@ -2,7 +2,23 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:note/models/note.dart';
 import 'package:note/services/encryption_service.dart';
-import 'package:note/services/local_database_service.dart';
+
+class _InMemoryKeyStore implements SecureKeyStore {
+  final Map<String, String> _data = {};
+
+  @override
+  Future<String?> read(String key) async => _data[key];
+
+  @override
+  Future<void> write(String key, String value) async {
+    _data[key] = value;
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    _data.remove(key);
+  }
+}
 
 void main() {
   setUpAll(() {
@@ -13,18 +29,17 @@ void main() {
 
   group('Encryption Integration Test', () {
     test('EncryptionService encrypts and decrypts correctly', () async {
-      final service = EncryptionService();
+      final service = EncryptionService.forTesting(keyStore: _InMemoryKeyStore());
       final original = 'Nội dung bí mật cần mã hóa';
-      
+
       final encrypted = await service.encrypt(original);
-      print('Encrypted: $encrypted');
-      
+
       expect(encrypted, isNot(equals(original)));
+      expect(encrypted, startsWith('v2:'));
       expect(encrypted, isNotEmpty);
 
       final decrypted = await service.decrypt(encrypted);
-      print('Decrypted: $decrypted');
-      
+
       expect(decrypted, equals(original));
     });
 
@@ -62,9 +77,9 @@ void main() {
     });
 
     test('EncryptionService handles empty strings', () async {
-       final service = EncryptionService();
-       expect(await service.encrypt(''), equals(''));
-       expect(await service.decrypt(''), equals(''));
+      final service = EncryptionService.forTesting(keyStore: _InMemoryKeyStore());
+      expect(await service.encrypt(''), equals(''));
+      expect(await service.decrypt(''), equals(''));
     });
   });
 }

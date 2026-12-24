@@ -79,11 +79,13 @@ class EncryptionService {
   final Chacha20 _legacyChacha = Chacha20.poly1305Aead();
 
   Uint8List? _cachedKeyBytes;
+  Future<SecretKey>? _pendingKeyLoad;
 
   bool get hasCachedKey => _cachedKeyBytes != null;
 
   /// Clears the in-memory key buffer (e.g. on Vault lock / Panic Lock).
   void lockMemoryKey() {
+    _pendingKeyLoad = null;
     if (_cachedKeyBytes != null) {
       _cachedKeyBytes!.fillRange(0, _cachedKeyBytes!.length, 0);
       _cachedKeyBytes = null;
@@ -95,6 +97,25 @@ class EncryptionService {
       return SecretKey(Uint8List.fromList(_cachedKeyBytes!));
     }
 
+    final pending = _pendingKeyLoad;
+    if (pending != null) {
+      final key = await pending;
+      return SecretKey(Uint8List.fromList(await key.extractBytes()));
+    }
+
+    final future = _loadOrCreateMasterKeyInternal();
+    _pendingKeyLoad = future;
+    try {
+      final key = await future;
+      return SecretKey(Uint8List.fromList(await key.extractBytes()));
+    } finally {
+      if (identical(_pendingKeyLoad, future)) {
+        _pendingKeyLoad = null;
+      }
+    }
+  }
+
+  Future<SecretKey> _loadOrCreateMasterKeyInternal() async {
     String? storedB64 = await _keyStore.read(_storageKey);
     if (storedB64 != null && storedB64.isNotEmpty) {
       final decoded = base64.decode(storedB64);

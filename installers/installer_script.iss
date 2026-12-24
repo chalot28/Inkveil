@@ -24,7 +24,7 @@ DisableProgramGroupPage=yes
 ;PrivilegesRequired=lowest
 OutputDir=Output
 OutputBaseFilename=InkveilSetup
- Compression=lzma
+Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
 
