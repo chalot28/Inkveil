@@ -3,23 +3,23 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 
-/// Mode for [AiProcessingOverlay] so the veil matches the active workflow.
+/// Mode for [AiProcessingOverlay] so the ambient edge glow matches the workflow.
 enum AiOverlayMode {
-  /// Active neural-listening veil while dictating with the microphone.
+  /// Ambient listening border glow while dictating with the microphone.
   listening,
 
-  /// High-intensity processing veil while AI or offline Whisper runs.
+  /// Ambient processing border glow while AI or offline Whisper runs.
   processing,
 }
 
-/// Futuristic translucent AI veil overlaid on the note editor page.
+/// Modern border-only ambient AI glow overlay inspired by contemporary
+/// voice/AI interfaces.
 ///
-/// Features:
-/// - Subtle frosted glass shield that visibly locks the underlying note
-/// - Drifting ambient plasma glow orbs
-/// - Rotating chromatic neon aura border with blurred bloom
-/// - Sweeping horizontal neural scanline beam
-/// - Compact dark-glass HUD pill with animated waveform/core and optional Stop action
+/// Design goals:
+/// - **Edge-only**: no center blur or dark wash, keeping the note crisp and readable.
+/// - **Smooth motion**: dedicated entrance/exit controller so the glow blooms
+///   in and dissolves out smoothly instead of snapping.
+/// - **Minimal**: zero redundant badges or caption text over the editor.
 class AiProcessingOverlay extends StatefulWidget {
   final bool visible;
   final AiOverlayMode mode;
@@ -31,7 +31,7 @@ class AiProcessingOverlay extends StatefulWidget {
     super.key,
     required this.visible,
     this.mode = AiOverlayMode.processing,
-    this.label = 'AI đang xử lý...',
+    this.label = '',
     this.blockInteraction = true,
     this.onStop,
   });
@@ -41,407 +41,332 @@ class AiProcessingOverlay extends StatefulWidget {
 }
 
 class _AiProcessingOverlayState extends State<AiProcessingOverlay>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
+    with TickerProviderStateMixin {
+  late final AnimationController _flowController;
+  late final AnimationController _enterController;
+  late final Animation<double> _enterCurve;
+  late final Animation<double> _pillSlideCurve;
+
+  // Keep the last active mode/stop callback while fading out so exit is seamless.
+  late AiOverlayMode _activeMode;
+  VoidCallback? _activeOnStop;
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
+    _activeMode = widget.mode;
+    _activeOnStop = widget.onStop;
+
+    _flowController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 3200),
+      duration: const Duration(milliseconds: 4800),
     );
+
+    _enterController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 460),
+      reverseDuration: const Duration(milliseconds: 280),
+      value: widget.visible ? 1.0 : 0.0,
+    );
+
+    _enterCurve = CurvedAnimation(
+      parent: _enterController,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+
+    _pillSlideCurve = CurvedAnimation(
+      parent: _enterController,
+      curve: Curves.easeOutBack,
+      reverseCurve: Curves.easeInCubic,
+    );
+
+    _enterController.addStatusListener((status) {
+      if (status == AnimationStatus.dismissed && _flowController.isAnimating) {
+        _flowController.stop();
+      }
+      if (mounted) setState(() {});
+    });
+
     if (widget.visible) {
-      _controller.repeat();
+      _flowController.repeat();
     }
   }
 
   @override
   void didUpdateWidget(covariant AiProcessingOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.visible && !_controller.isAnimating) {
-      _controller.repeat();
-    } else if (!widget.visible && _controller.isAnimating) {
-      _controller.stop();
+
+    if (widget.visible) {
+      _activeMode = widget.mode;
+      _activeOnStop = widget.onStop;
+      if (!_flowController.isAnimating) {
+        _flowController.repeat();
+      }
+      if (_enterController.status != AnimationStatus.forward &&
+          _enterController.status != AnimationStatus.completed) {
+        _enterController.forward();
+      }
+    } else if (_enterController.status != AnimationStatus.reverse &&
+        _enterController.status != AnimationStatus.dismissed) {
+      _enterController.reverse();
     }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _flowController.dispose();
+    _enterController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final isListening = widget.mode == AiOverlayMode.listening;
+    final isRendering = widget.visible || _enterController.value > 0.0;
     final shouldBlock = widget.visible && widget.blockInteraction;
 
-    // Palette tuned for a dramatic, high-tech AI look on both light & dark themes.
+    if (!isRendering) {
+      return const SizedBox.shrink();
+    }
+
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isListening = _activeMode == AiOverlayMode.listening;
+
+    // Refined luminous palettes aligned with M3 Expressive / modern AI aesthetics.
     final colors = isListening
         ? const [
-            Color(0xFFFF2A5F), // Neon crimson
-            Color(0xFF9333EA), // Electric violet
-            Color(0xFF00E5FF), // Cyber cyan
-            Color(0xFFFF6B35), // Hot coral
-            Color(0xFFFF2A5F),
+            Color(0xFFFF5E7E), // Soft rose
+            Color(0xFFA855F7), // Luminous violet
+            Color(0xFF38BDF8), // Sky cyan
+            Color(0xFFFF9F68), // Warm coral-amber
+            Color(0xFFFF5E7E),
           ]
         : const [
-            Color(0xFF00E5FF), // Cyber cyan
-            Color(0xFF6366F1), // Deep indigo
-            Color(0xFFA855F7), // Neon violet
-            Color(0xFFEC4899), // Magenta pulse
-            Color(0xFF00E5FF),
+            Color(0xFF6366F1), // M3E AI Indigo
+            Color(0xFF8B5CF6), // M3E AI Violet
+            Color(0xFF38BDF8), // Luminous sky
+            Color(0xFFC084FC), // Soft orchid
+            Color(0xFF6366F1),
           ];
 
     final coreAccent = isListening
-        ? const Color(0xFFFF2A5F)
-        : const Color(0xFF00E5FF);
+        ? const Color(0xFFFF5E7E)
+        : const Color(0xFF6366F1);
 
     return IgnorePointer(
       ignoring: !shouldBlock,
-      child: AnimatedOpacity(
-        opacity: widget.visible ? 1.0 : 0.0,
-        duration: widget.visible
-            ? const Duration(milliseconds: 180)
-            : const Duration(milliseconds: 90),
-        curve: Curves.easeOutCubic,
-        child: widget.visible
-            ? RepaintBoundary(
-                child: AbsorbPointer(
-                  absorbing: shouldBlock,
-                  child: ClipRect(
-                    child: BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 1.6, sigmaY: 1.6),
-                      child: AnimatedBuilder(
-                        animation: _controller,
-                        builder: (context, _) {
-                          final t = _controller.value;
-                          return Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              // 1. Custom painted glass tint, drifting plasma orbs,
-                              //    neural scan beam, and rotating neon aura border.
-                              CustomPaint(
-                                painter: _AiVeilPainter(
-                                  progress: t,
-                                  colors: colors,
-                                  isListening: isListening,
-                                ),
-                              ),
+      child: RepaintBoundary(
+        child: AbsorbPointer(
+          absorbing: shouldBlock,
+          child: Semantics(
+            label: widget.label.isNotEmpty ? widget.label : null,
+            liveRegion: widget.visible,
+            child: ClipRect(
+              child: AnimatedBuilder(
+                animation: Listenable.merge([
+                  _flowController,
+                  _enterController,
+                ]),
+                builder: (context, _) {
+                  final enter = _enterCurve.value.clamp(0.0, 1.0);
+                  final pillSlide = _pillSlideCurve.value;
+                  final t = _flowController.value;
 
-                              // 2. Dark-glass floating HUD pill (interactive Stop button)
-                              Align(
-                                alignment: Alignment.topCenter,
-                                child: Padding(
-                                  padding: const EdgeInsets.only(top: 14),
-                                  child: _HudPill(
-                                    label: widget.label,
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      // 1. Border-only ambient luminous aura (center stays 100% crisp)
+                      CustomPaint(
+                        painter: _AmbientEdgeGlowPainter(
+                          progress: t,
+                          enter: enter,
+                          colors: colors,
+                          isDark: isDark,
+                        ),
+                      ),
+
+                      // 2. Minimal, text-free floating stop control (only when stoppable)
+                      if (_activeOnStop != null)
+                        Align(
+                          alignment: Alignment.topCenter,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: Opacity(
+                              opacity: enter,
+                              child: Transform.translate(
+                                offset: Offset(0, -14 * (1.0 - pillSlide)),
+                                child: Transform.scale(
+                                  scale: 0.88 + 0.12 * pillSlide,
+                                  child: _MinimalStopPill(
+                                    progress: t,
                                     accent: coreAccent,
                                     secondary: colors[1],
-                                    progress: t,
-                                    isListening: isListening,
-                                    onStop: widget.onStop,
+                                    isDark: isDark,
+                                    onStop: _activeOnStop!,
                                   ),
                                 ),
                               ),
-                            ],
-                          );
-                        },
-                      ),
-                    ),
-                  ),
-                ),
-              )
-            : const SizedBox.shrink(),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
 }
 
-class _AiVeilPainter extends CustomPainter {
+class _AmbientEdgeGlowPainter extends CustomPainter {
   final double progress;
+  final double enter;
   final List<Color> colors;
-  final bool isListening;
+  final bool isDark;
 
-  const _AiVeilPainter({
+  const _AmbientEdgeGlowPainter({
     required this.progress,
+    required this.enter,
     required this.colors,
-    required this.isListening,
+    required this.isDark,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (enter <= 0.001 || size.isEmpty) return;
+
     final rect = Offset.zero & size;
     final angle = progress * 2 * math.pi;
-    final pulse = 0.5 + 0.5 * math.sin(angle * 2);
+    final breathe = 0.90 + 0.10 * math.sin(angle * 2);
+    final edgeAlphaScale = enter * (isDark ? 1.0 : 0.86);
 
-    // 1. Deep translucent obsidian vignette (clearly feels "AI shield engaged")
-    final vignette = RadialGradient(
-      center: Alignment.center,
-      radius: 0.92,
-      colors: [
-        const Color(0xFF060712).withValues(alpha: 0.14),
-        const Color(0xFF090818).withValues(alpha: 0.34 + 0.06 * pulse),
-      ],
-    );
-    canvas.drawRect(rect, Paint()..shader = vignette.createShader(rect));
+    // Subtle rounded frame that settles smoothly inward on entrance.
+    final settleInset = (1.0 - enter) * -6.0;
+    final frameRect = rect.deflate(1.2 + settleInset);
+    const frameRadius = Radius.circular(8);
+    final outerRRect = RRect.fromRectAndRadius(frameRect, frameRadius);
 
-    // 2. Drifting plasma orbs near edges/corners
-    final orb1 = Offset(
-      size.width * (0.20 + 0.16 * math.cos(angle)),
-      size.height * (0.22 + 0.14 * math.sin(angle)),
-    );
-    final orb2 = Offset(
-      size.width * (0.80 + 0.14 * math.sin(angle)),
-      size.height * (0.76 + 0.15 * math.cos(angle)),
-    );
-    final orb3 = Offset(
-      size.width * (0.52 + 0.22 * math.cos(angle + 2.1)),
-      size.height * (0.12 + 0.08 * math.sin(angle * 2)),
-    );
-
-    _drawOrb(canvas, orb1, size.shortestSide * 0.42, colors[0], 0.20);
-    _drawOrb(canvas, orb2, size.shortestSide * 0.46, colors[1], 0.18);
-    _drawOrb(canvas, orb3, size.shortestSide * 0.30, colors[2], 0.16);
-
-    // 3. Sweeping horizontal neural scanline beam
-    final scanY = (progress * 1.25 - 0.125) * size.height;
-    final beamHeight = size.height * 0.18;
-    final beamRect = Rect.fromLTWH(0, scanY - beamHeight, size.width, beamHeight);
-    final beamGrad = LinearGradient(
-      begin: Alignment.topCenter,
-      end: Alignment.bottomCenter,
-      colors: [
-        Colors.transparent,
-        colors[2].withValues(alpha: 0.10),
-        colors[0].withValues(alpha: 0.24),
-      ],
-    );
-    canvas.drawRect(beamRect, Paint()..shader = beamGrad.createShader(beamRect));
-
-    // Crisp leading laser edge
-    final linePaint = Paint()
-      ..strokeWidth = 1.6
-      ..shader = LinearGradient(
-        colors: [
-          Colors.transparent,
-          colors[2].withValues(alpha: 0.75),
-          Colors.white.withValues(alpha: 0.90),
-          colors[0].withValues(alpha: 0.75),
-          Colors.transparent,
-        ],
-      ).createShader(Rect.fromLTWH(0, scanY, size.width, 2));
-    canvas.drawLine(Offset(0, scanY), Offset(size.width, scanY), linePaint);
-
-    // 4. Rotating chromatic aura border (outer glow + crisp inner edge)
+    // Slightly soft-shifted inner sweep keeps colors flowing smoothly along all 4 sides.
     final sweepShader = SweepGradient(
       center: Alignment.center,
       colors: colors,
       transform: GradientRotation(angle),
     ).createShader(rect);
 
-    final glowBorder = Paint()
+    // Layer 1: Wide, soft atmospheric edge bloom (feathers smoothly inward, center untouched).
+    final outerBloom = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 10.0 + 4.0 * pulse
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 10)
-      ..shader = sweepShader;
-    canvas.drawRect(rect.deflate(3), glowBorder);
+      ..strokeWidth = (28.0 * breathe) * (0.45 + 0.55 * enter)
+      ..maskFilter = MaskFilter.blur(BlurStyle.normal, 18.0 * enter)
+      ..shader = sweepShader
+      ..color = Colors.white.withValues(alpha: 0.24 * edgeAlphaScale);
+    canvas.drawRRect(outerRRect, outerBloom);
 
-    final sharpBorder = Paint()
+    // Layer 2: Mid radiant glow giving luminous depth near the edge.
+    final midGlow = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = isListening ? 2.4 : 2.6
-      ..shader = sweepShader;
-    canvas.drawRect(rect.deflate(1.2), sharpBorder);
+      ..strokeWidth = (10.0 * breathe) * (0.5 + 0.5 * enter)
+      ..maskFilter = MaskFilter.blur(BlurStyle.normal, 7.0 * enter)
+      ..shader = sweepShader
+      ..color = Colors.white.withValues(alpha: 0.44 * edgeAlphaScale);
+    canvas.drawRRect(outerRRect, midGlow);
 
-    // 5. Subtle corner tech brackets for extra "system active" sharpness
-    _drawCornerBrackets(canvas, size, colors[0].withValues(alpha: 0.85));
-  }
-
-  void _drawOrb(
-    Canvas canvas,
-    Offset center,
-    double radius,
-    Color color,
-    double alpha,
-  ) {
-    final r = Rect.fromCircle(center: center, radius: radius);
-    final paint = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          color.withValues(alpha: alpha),
-          color.withValues(alpha: 0.0),
-        ],
-      ).createShader(r);
-    canvas.drawCircle(center, radius, paint);
-  }
-
-  void _drawCornerBrackets(Canvas canvas, Size size, Color color) {
-    const len = 18.0;
-    const inset = 10.0;
-    final p = Paint()
-      ..color = color
-      ..strokeWidth = 2.0
+    // Layer 3: Crisp iridescent hairline rim framing the editor cleanly.
+    final crispRim = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round;
-
-    // Top-left
-    canvas.drawPath(
-      Path()
-        ..moveTo(inset, inset + len)
-        ..lineTo(inset, inset)
-        ..lineTo(inset + len, inset),
-      p,
-    );
-    // Top-right
-    canvas.drawPath(
-      Path()
-        ..moveTo(size.width - inset - len, inset)
-        ..lineTo(size.width - inset, inset)
-        ..lineTo(size.width - inset, inset + len),
-      p,
-    );
-    // Bottom-left
-    canvas.drawPath(
-      Path()
-        ..moveTo(inset, size.height - inset - len)
-        ..lineTo(inset, size.height - inset)
-        ..lineTo(inset + len, size.height - inset),
-      p,
-    );
-    // Bottom-right
-    canvas.drawPath(
-      Path()
-        ..moveTo(size.width - inset - len, size.height - inset)
-        ..lineTo(size.width - inset, size.height - inset)
-        ..lineTo(size.width - inset, size.height - inset - len),
-      p,
+      ..strokeWidth = 2.0 + 0.4 * enter
+      ..shader = sweepShader
+      ..color = Colors.white.withValues(alpha: 0.90 * enter);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect.deflate(1.1), frameRadius),
+      crispRim,
     );
   }
 
   @override
-  bool shouldRepaint(covariant _AiVeilPainter oldDelegate) {
+  bool shouldRepaint(covariant _AmbientEdgeGlowPainter oldDelegate) {
     return oldDelegate.progress != progress ||
-        oldDelegate.isListening != isListening ||
+        oldDelegate.enter != enter ||
+        oldDelegate.isDark != isDark ||
         oldDelegate.colors != colors;
   }
 }
 
-class _HudPill extends StatelessWidget {
-  final String label;
+class _MinimalStopPill extends StatelessWidget {
+  final double progress;
   final Color accent;
   final Color secondary;
-  final double progress;
-  final bool isListening;
-  final VoidCallback? onStop;
+  final bool isDark;
+  final VoidCallback onStop;
 
-  const _HudPill({
-    required this.label,
+  const _MinimalStopPill({
+    required this.progress,
     required this.accent,
     required this.secondary,
-    required this.progress,
-    required this.isListening,
-    this.onStop,
+    required this.isDark,
+    required this.onStop,
   });
 
   @override
   Widget build(BuildContext context) {
     final pulse = 0.5 + 0.5 * math.sin(progress * 4 * math.pi);
+    final surface = isDark
+        ? const Color(0xFF14161F).withValues(alpha: 0.72)
+        : Colors.white.withValues(alpha: 0.78);
+    final borderColor =
+        Color.lerp(accent, secondary, pulse)!.withValues(alpha: isDark ? 0.50 : 0.42);
 
-    return Container(
-      padding: EdgeInsets.fromLTRB(14, 7, onStop != null ? 8 : 14, 7),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0A0B14).withValues(alpha: 0.88),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(
-          width: 1.2,
-          color: Color.lerp(accent, secondary, pulse)!.withValues(alpha: 0.78),
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: accent.withValues(alpha: 0.35),
-            blurRadius: 18,
-            spreadRadius: -1,
-          ),
-          BoxShadow(
-            color: secondary.withValues(alpha: 0.25),
-            blurRadius: 24,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (isListening)
-            _WaveformBars(progress: progress, color: accent)
-          else
-            Transform.rotate(
-              angle: progress * 2 * math.pi,
-              child: Icon(
-                Icons.auto_awesome,
-                size: 15,
-                color: Color.lerp(accent, secondary, pulse),
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(999),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(12, 5, 5, 5),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: borderColor, width: 1.0),
+            boxShadow: [
+              BoxShadow(
+                color: accent.withValues(alpha: isDark ? 0.24 : 0.16),
+                blurRadius: 16,
+                offset: const Offset(0, 4),
               ),
-            ),
-          const SizedBox(width: 10),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-            decoration: BoxDecoration(
-              color: accent.withValues(alpha: 0.18),
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: accent.withValues(alpha: 0.50), width: 0.7),
-            ),
-            child: Text(
-              isListening ? 'LIVE' : 'AI',
-              style: TextStyle(
-                fontSize: 9.5,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 1.1,
-                color: accent,
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.08),
+                blurRadius: 12,
+                offset: const Offset(0, 3),
               ),
-            ),
+            ],
           ),
-          const SizedBox(width: 8),
-          Text(
-            label,
-            style: const TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: Color(0xFFF8FAFC),
-              letterSpacing: 0.2,
-            ),
-          ),
-          if (onStop != null) ...[
-            const SizedBox(width: 10),
-            Material(
-              color: accent.withValues(alpha: 0.22),
-              shape: const StadiumBorder(),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: onStop,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.stop_rounded, size: 13, color: accent),
-                      const SizedBox(width: 3),
-                      const Text(
-                        'Dừng',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFFF8FAFC),
-                        ),
-                      ),
-                    ],
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _WaveformBars(progress: progress, accent: accent, secondary: secondary),
+              const SizedBox(width: 8),
+              Material(
+                color: accent.withValues(alpha: isDark ? 0.22 : 0.14),
+                shape: const CircleBorder(),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: onStop,
+                  child: SizedBox(
+                    width: 26,
+                    height: 26,
+                    child: Icon(
+                      Icons.stop_rounded,
+                      size: 16,
+                      color: accent,
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -449,9 +374,14 @@ class _HudPill extends StatelessWidget {
 
 class _WaveformBars extends StatelessWidget {
   final double progress;
-  final Color color;
+  final Color accent;
+  final Color secondary;
 
-  const _WaveformBars({required this.progress, required this.color});
+  const _WaveformBars({
+    required this.progress,
+    required this.accent,
+    required this.secondary,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -460,23 +390,17 @@ class _WaveformBars extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.center,
-        children: List.generate(5, (i) {
-          final wave = 0.35 +
-              0.65 *
-                  (0.5 + 0.5 * math.sin(progress * 6 * math.pi + i * 1.15));
+        children: List.generate(4, (i) {
+          final phase = progress * 6 * math.pi + i * 1.1;
+          final wave = 0.30 + 0.70 * (0.5 + 0.5 * math.sin(phase));
+          final color = Color.lerp(accent, secondary, i / 3)!;
           return Container(
-            width: 2.6,
+            width: 2.8,
             height: 14 * wave,
-            margin: const EdgeInsets.symmetric(horizontal: 1.2),
+            margin: const EdgeInsets.symmetric(horizontal: 1.5),
             decoration: BoxDecoration(
               color: color,
-              borderRadius: BorderRadius.circular(2),
-              boxShadow: [
-                BoxShadow(
-                  color: color.withValues(alpha: 0.65),
-                  blurRadius: 4,
-                ),
-              ],
+              borderRadius: BorderRadius.circular(999),
             ),
           );
         }),
