@@ -80,3 +80,6 @@ inkveil_vpn.dll
 inkveil_tsnet/
 tailscaled.state
 *.tskey
+
+# Large offline speech models (exceeds GitHub 100 MB limit)
+native/whisper/models/*.bin
