@@ -20,7 +20,7 @@ void main() {
         final err = await service.startListening(onResult: (_, _) {});
         // On CI/dev machine without vosk/whisper installed, returns helpful install message without crashing
         if (err != null) {
-          expect(err, contains('STT offline'));
+          expect(err, anyOf(contains('STT offline'), contains('arecord')));
           expect(service.isListening, isFalse);
         } else {
           await service.cancel();

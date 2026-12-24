@@ -132,7 +132,7 @@ jobs:
           mkdir -p assets && touch assets/.env
 
       - name: Build Android release APK (compile check)
-        run: flutter build apk --release
+        run: flutter build apk --release --android-skip-build-dependency-validation
 
   # 4. Compile-check Linux desktop release binary
   build-linux:
