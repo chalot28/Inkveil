@@ -59,17 +59,7 @@ flutter run
 
 ## Documentation
 
-- **[TECHNICAL_DOCS.md](TECHNICAL_DOCS.md)** — In-depth technical documentation covering the client architecture, cryptography & compression pipeline, local SQLite schema, Veil Keep isolation, AI Agent / RAG / Live Indexer, offline speech FFI bridges, screen security, and build/testing guides.
-
----
-
-## Contribute
-
-Inkveil is actively looking for developers, designers, testers, and security reviewers to help polish the app across Android, iOS, Windows, Linux, and macOS.
-
-- Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for setup instructions and PR guidelines.
-- Follow our **[Code of Conduct](CODE_OF_CONDUCT.md)**.
-- Found a security issue? Report it privately via **[SECURITY.md](SECURITY.md)**.
+- **[TECHNICAL_DOCS.md](TECHNICAL_DOCS.md)** — Client architecture, cryptography & compression pipeline, local SQLite schema, Veil Keep isolation, AI / RAG / Live Indexer, offline speech bridges, screen security, and build/testing guides.
 
 ---
 
