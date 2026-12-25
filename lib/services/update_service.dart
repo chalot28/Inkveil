@@ -66,7 +66,7 @@ class UpdateService {
   /// Current app version. Keep synced with `pubspec.yaml` (or pass `--dart-define=APP_VERSION=...`).
   static const String currentVersion = String.fromEnvironment(
     'APP_VERSION',
-    defaultValue: '1.4.0',
+    defaultValue: '1.4.1',
   );
 
   static const String _prefAutoCheck = 'inkveil_auto_check_updates';
