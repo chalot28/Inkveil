@@ -67,6 +67,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   String? _pendingDictationText;
   Timer? _mathDebounceTimer;
   Timer? _duplicateDebounceTimer;
+  Timer? _liveIndexDebounceTimer;
+  bool _documentMayHaveTables = false;
 
   late TextEditingController _titleController;
   late QuillController _quillController;
@@ -80,11 +82,20 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   bool _isAiProcessing = false;
   bool _hasSavedOnce = false;
   bool _exitSyncTriggered = false;
+  bool _isExiting = false;
+  Note? _pendingExitSnapshot;
   int? _noteId;
   int _saveGeneration = 0;
   Timer? _autoSaveTimer;
   StreamSubscription? _docChangesSub;
-  static const Duration _autoSaveDelay = Duration(milliseconds: 1200);
+  static const Duration _autoSaveDelay = Duration(milliseconds: 700);
+  static const Duration _liveIndexDebounceDelay = Duration(milliseconds: 600);
+  final ValueNotifier<({bool isSaving, bool hasChanges, bool hasSavedOnce})>
+      _saveStatus = ValueNotifier((
+    isSaving: false,
+    hasChanges: false,
+    hasSavedOnce: false,
+  ));
   OverlayEntry? _selectionOverlay;
   final GlobalKey _editorAreaKey = GlobalKey();
   Offset? _pointerDownPos;
@@ -129,7 +140,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
     _smartSync = SmartSyncScheduler(
       onSync: (reason) async {
-        final snapshot = _buildNoteSnapshot();
+        final snapshot = _pendingExitSnapshot ?? (mounted ? _buildNoteSnapshot() : null);
         if (snapshot == null) return false;
         final result = await _syncService.saveNote(
           snapshot,
@@ -151,13 +162,23 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     }
 
     _titleController.addListener(_onTextChanged);
-    _docChangesSub =
-        _quillController.document.changes.listen((_) => _onTextChanged());
+    _docChangesSub = _quillController.document.changes.listen((event) {
+      if (!_documentMayHaveTables) {
+        for (final op in event.change.toList()) {
+          if (op.data is Map && (op.data as Map).containsKey('table')) {
+            _documentMayHaveTables = true;
+            break;
+          }
+        }
+      }
+      _onTextChanged();
+    });
     _quillController.addListener(_onSelectionChanged);
   }
 
   void _loadContent() {
     final content = widget.note?.content ?? '';
+    _documentMayHaveTables = content.contains('"table"');
     Document doc;
     if (content.isEmpty) {
       doc = Document();
@@ -193,10 +214,21 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
   bool _isNormalizingTables = false;
 
+  void _notifySaveStatus() {
+    final next = (
+      isSaving: _isSaving,
+      hasChanges: _hasChanges,
+      hasSavedOnce: _hasSavedOnce,
+    );
+    if (_saveStatus.value != next) {
+      _saveStatus.value = next;
+    }
+  }
+
   void _onTextChanged() {
     // Skip expensive per-chunk document scans while streaming dictation so the UI stays 60fps.
     if (!_isDictating) {
-      if (!_isNormalizingTables) {
+      if (_documentMayHaveTables && !_isNormalizingTables) {
         _isNormalizingTables = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           try {
@@ -218,7 +250,11 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     });
 
     if (!_aiBlocked) {
-      _liveIndexService.onContentChanged(_quillController.document.toPlainText());
+      _liveIndexDebounceTimer?.cancel();
+      _liveIndexDebounceTimer = Timer(_liveIndexDebounceDelay, () {
+        if (!mounted || _isDictating || _aiBlocked) return;
+        _liveIndexService.onContentChanged(_quillController.document.toPlainText());
+      });
     }
 
     if (!_aiBlocked && _allNotes.isNotEmpty) {
@@ -241,7 +277,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   void _markDirty() {
     _saveGeneration++;
     if (!_hasChanges) {
-      setState(() => _hasChanges = true);
+      _hasChanges = true;
+      _notifySaveStatus();
     }
     _scheduleAutoSave();
   }
@@ -279,30 +316,64 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     );
   }
 
-  void _flushAndSyncOnExit() {
+  Future<void> _flushAndSaveOnExit() async {
     if (_exitSyncTriggered) return;
     _autoSaveTimer?.cancel();
     _tableGuard.flushActiveTable();
+
+    final shouldPersist = _hasChanges || (!_hasSavedOnce && _noteId == null);
+    if (!shouldPersist) return;
+
     final snapshot = _buildNoteSnapshot();
     if (snapshot == null) return;
+
     _exitSyncTriggered = true;
+    _pendingExitSnapshot = snapshot;
     final callback = widget.onSavedInWorkspace;
-    _smartSync
-        .flushNow(
+    final noteSavedCallback = widget.onNoteSaved;
+    final isNew = _noteId == null;
+
+    try {
+      // Persist to local SQLite immediately using the pre-captured snapshot
+      // (never re-read controllers after dispose), while cloud sync runs in background.
+      final result = await _syncService.saveNote(
+        snapshot,
+        isNew: isNew,
+        waitForSync: false,
+        syncToCloud: true,
+      );
+      if (result.success && result.id != null) {
+        _noteId = result.id;
+        _hasSavedOnce = true;
+        _hasChanges = false;
+        _smartSync.markSynced(
           title: snapshot.title,
           content: snapshot.content,
-          isExit: true,
-        )
-        .then((_) => callback?.call())
-        .catchError((e) {
-      debugPrint('Auto-sync on exit failed: $e');
-    });
+        );
+        if (noteSavedCallback != null) {
+          noteSavedCallback(snapshot.copyWith(id: result.id));
+        } else {
+          callback?.call();
+        }
+      }
+    } catch (e) {
+      debugPrint('Auto-save on exit failed: $e');
+    }
+  }
+
+  void _flushAndSyncOnExit() {
+    _flushAndSaveOnExit().ignore();
   }
 
   void _onSelectionChanged() {
     if (_quillController.selection.isCollapsed) {
       _removeSelectionOverlay();
-      _evaluateCurrentLineMath();
+      if (!_isDictating) {
+        _mathDebounceTimer?.cancel();
+        _mathDebounceTimer = Timer(const Duration(milliseconds: 180), () {
+          if (mounted && !_isDictating) _evaluateCurrentLineMath();
+        });
+      }
     }
   }
 
@@ -590,6 +661,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _dictationIndexTimer?.cancel();
     _mathDebounceTimer?.cancel();
     _duplicateDebounceTimer?.cancel();
+    _liveIndexDebounceTimer?.cancel();
+    _saveStatus.dispose();
     _speechService.cancel();
     _flushAndSyncOnExit();
     _liveIndexService.dispose();
@@ -620,7 +693,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
     final genAtStart = _saveGeneration;
     final isNew = _noteId == null;
-    setState(() => _isSaving = true);
+    _isSaving = true;
+    _notifySaveStatus();
     try {
       if (isManual && _isEditing && widget.note != null) {
         await _localDb.saveNoteRevision(NoteRevision(
@@ -657,15 +731,17 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       }
 
       if (mounted) {
-        setState(() {
-          _hasSavedOnce = true;
-          if (_saveGeneration == genAtStart) {
-            _hasChanges = false;
-          }
-        });
+        _hasSavedOnce = true;
+        if (_saveGeneration == genAtStart) {
+          _hasChanges = false;
+        }
+        _notifySaveStatus();
         if (result.success) {
-          widget.onNoteSaved?.call(noteToSave.copyWith(id: _noteId));
-          widget.onSavedInWorkspace?.call();
+          if (widget.onNoteSaved != null) {
+            widget.onNoteSaved!(noteToSave.copyWith(id: _noteId));
+          } else {
+            widget.onSavedInWorkspace?.call();
+          }
         }
         if (isManual) {
           AppSnackBar.success(context, 'Đã lưu & mã hóa XChaCha20');
@@ -677,7 +753,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       }
     } finally {
       if (mounted) {
-        setState(() => _isSaving = false);
+        _isSaving = false;
+        _notifySaveStatus();
         // If user kept typing while saving, schedule another auto-save.
         if (_hasChanges) {
           _scheduleAutoSave();
@@ -964,9 +1041,13 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     final isWide = MediaQuery.of(context).size.width >= 900;
 
     return PopScope(
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) {
-          _flushAndSyncOnExit();
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop || _isExiting) return;
+        _isExiting = true;
+        await _flushAndSaveOnExit();
+        if (context.mounted) {
+          Navigator.of(context).pop(result);
         }
       },
       child: Scaffold(
@@ -988,32 +1069,42 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                   fontWeight: FontWeight.w600,
                 ),
               )
-            else if (_isSaving)
-              Text(
-                'Đang lưu...',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: colorScheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w400,
-                ),
-              )
-            else if (_hasChanges)
-              Text(
-                'Chưa lưu',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: colorScheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w400,
-                ),
-              )
-            else if (_hasSavedOnce)
-              Text(
-                'Đã tự lưu',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: M3ETokens.vaultSafeEmerald,
-                  fontWeight: FontWeight.w500,
-                ),
+            else
+              ValueListenableBuilder<({bool isSaving, bool hasChanges, bool hasSavedOnce})>(
+                valueListenable: _saveStatus,
+                builder: (context, status, _) {
+                  if (status.isSaving) {
+                    return Text(
+                      'Đang lưu...',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w400,
+                      ),
+                    );
+                  }
+                  if (status.hasChanges) {
+                    return Text(
+                      'Chưa lưu',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w400,
+                      ),
+                    );
+                  }
+                  if (status.hasSavedOnce) {
+                    return Text(
+                      'Đã tự lưu',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: M3ETokens.vaultSafeEmerald,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    );
+                  }
+                  return const SizedBox.shrink();
+                },
               ),
           ],
         ),
@@ -1188,11 +1279,16 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               ),
             ],
           ),
-          if (_isSaving)
-            const Padding(
-              padding: EdgeInsets.all(14),
-              child: M3ELoadingIndicator(size: 18),
-            ),
+          ValueListenableBuilder<({bool isSaving, bool hasChanges, bool hasSavedOnce})>(
+            valueListenable: _saveStatus,
+            builder: (context, status, _) {
+              if (!status.isSaving) return const SizedBox.shrink();
+              return const Padding(
+                padding: EdgeInsets.all(14),
+                child: M3ELoadingIndicator(size: 18),
+              );
+            },
+          ),
         ],
       ),
       body: Row(
@@ -1287,10 +1383,11 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                           }
                         },
                         onPointerUp: _handleEditorPointerUp,
-                        child: ValueListenableBuilder<bool>(
-                          valueListenable: _tableGuard.isFocused,
-                          builder: (context, tableFocused, _) {
-                            return QuillEditor.basic(
+                        child: RepaintBoundary(
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: _tableGuard.isFocused,
+                            builder: (context, tableFocused, _) {
+                              return QuillEditor.basic(
                               controller: _quillController,
                               focusNode: _editorFocusNode,
                               scrollController: _editorScrollController,
@@ -1326,6 +1423,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                         ),
                       ),
                     ),
+                  ),
                     if (_backlinks.isNotEmpty) _buildBacklinksFooter(colorScheme),
                     // Keep editor content and backlinks strictly above the floating toolbar dock.
                     const SizedBox(height: 74),
@@ -1416,8 +1514,9 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
             ),
           ),
           if (isWide && _isCompanionOpen && !_aiBlocked)
-            SizedBox(
-              width: 340,
+            RepaintBoundary(
+              child: SizedBox(
+                width: 340,
               child: Container(
                 decoration: BoxDecoration(
                   color: colorScheme.surfaceContainerLow,
@@ -1492,6 +1591,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 ),
               ),
             ),
+          ),
         ],
       ),
       ),
@@ -1616,15 +1716,17 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     final docLen = _quillController.document.length;
     final insertAt = docLen > 0 ? docLen - 1 : 0;
     final prefix = insertAt > 0 ? '\n' : '';
-    final line = '$prefix- [ ] $clean';
+    final line = '$prefix$clean';
+    final textStart = insertAt + prefix.length;
     _quillController.document.insert(insertAt, line);
+    _quillController.document.format(textStart, clean.length, Attribute.unchecked);
     _quillController.updateSelection(
       TextSelection.collapsed(offset: insertAt + line.length),
       ChangeSource.local,
     );
     _markDirty();
     if (mounted) {
-      AppSnackBar.success(context, 'Đã chèn việc cần làm vào ghi chú');
+      AppSnackBar.success(context, 'Đã thêm vào checklist trong ghi chú');
     }
   }
 
@@ -2118,12 +2220,13 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               style: FilledButton.styleFrom(shape: const StadiumBorder()),
               onPressed: () {
                 Navigator.pop(ctx);
+                _documentMayHaveTables = true;
                 insertInteractiveTable(
                   _quillController,
                   rows: p.rows,
                   cols: p.cols,
                 );
-                setState(() => _hasChanges = true);
+                _markDirty();
               },
               child: Text(p.label),
             );

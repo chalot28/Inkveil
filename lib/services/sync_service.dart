@@ -14,6 +14,7 @@ class SyncService {
   final Connectivity _connectivity = Connectivity();
   final EncryptionService _encryptionService = EncryptionService();
   final AuthService _authService = AuthService();
+  static Future<SyncResult>? _activeSyncFuture;
 
 
   Future<bool> hasInternetConnection() async {
@@ -25,6 +26,24 @@ class SyncService {
 
 
   Future<SyncResult> syncAll() async {
+    final inFlight = _activeSyncFuture;
+    if (inFlight != null) {
+      print('⏳ Sync đang chạy — chờ hoàn tất thay vì chạy chồng');
+      return await inFlight;
+    }
+
+    final future = _runSyncAll();
+    _activeSyncFuture = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_activeSyncFuture, future)) {
+        _activeSyncFuture = null;
+      }
+    }
+  }
+
+  Future<SyncResult> _runSyncAll() async {
     print('🔄 Bắt đầu đồng bộ thông minh (có mã hóa)...');
     
     // Check if user is logged in
@@ -153,8 +172,13 @@ class SyncService {
              await _localDb.upsertNote(noteToUpload, isSynced: false);
           }
 
-          await _tursoService.updateNote(noteToUpload);
-          await _localDb.markAsSynced(localNote.id!);
+          final uploaded = await _tursoService.updateNote(noteToUpload);
+          if (uploaded) {
+            await _localDb.markAsSynced(localNote.id!);
+          } else {
+            print('❌ Failed to upload conflict note #${localNote.id}');
+            continue;
+          }
         } else {
           // Server mới hơn - tải về và giải mã
           print('☁️  Conflict #${serverNote.id}: Server mới hơn, download');
@@ -243,9 +267,11 @@ class SyncService {
         final localDeleted = localNote.deletedAt;
         final serverDeleted = serverNote.deletedAt;
         
-        // Check if both timestamp and deleted_at are the same
-        if (localTime == serverTime && 
-            _areDatesEqual(localDeleted, serverDeleted)) {
+        // Check if timestamp, deleted_at, title, and favorite are identical
+        if (localTime == serverTime &&
+            _areDatesEqual(localDeleted, serverDeleted) &&
+            localNote.title == serverNote.title &&
+            localNote.isFavorite == serverNote.isFavorite) {
             // Completely identical - no sync needed
             unchanged.add(serverNote);
         } else {

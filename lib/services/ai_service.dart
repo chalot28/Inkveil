@@ -8,6 +8,7 @@ import 'export_service.dart';
 import 'local_database_service.dart';
 import 'rag_index_service.dart';
 import 'sync_service.dart';
+import 'worker_api_client.dart';
 
 enum AiMode {
   chat,
@@ -289,10 +290,29 @@ class AiService {
     int maxTokens = 1024,
     double temperature = 0.6,
     bool jsonMode = false,
+    String modelTier = 'fast',
   }) async {
+    // 1. Prefer Go server AI proxy whenever user is signed in (no API key needed)
+    final worker = WorkerApiClient();
+    if (worker.isConfigured) {
+      final token = await worker.getToken();
+      if (token != null && token.isNotEmpty) {
+        final res = await worker.sendAiChat(
+          prompt: message,
+          systemPrompt: systemPrompt,
+          temperature: temperature,
+          maxTokens: maxTokens,
+          jsonMode: jsonMode,
+          modelTier: modelTier,
+        );
+        return (res['reply'] ?? '').toString();
+      }
+    }
+
+    // 2. Fallback to optional BYOK Groq API key (for offline/unauthenticated dev use)
     final apiKey = await getGroqApiKey();
     if (apiKey == null || apiKey.isEmpty) {
-      throw Exception('Chưa có Groq API Key. Vui lòng nhập Groq API Key trong Cài đặt.');
+      throw Exception('Vui lòng đăng nhập tài khoản Inkveil để dùng AI từ máy chủ.');
     }
 
     final activeModel = _resolvedGroqModel ?? modelLlamaGroq;
@@ -320,7 +340,7 @@ class AiService {
           "max_tokens": maxTokens,
           if (useJsonMode) "response_format": {"type": "json_object"},
           if (useJsonMode && isReasoningModel && useLowReasoning)
-            "reasoning_effort": "low",
+            "reasoning_effort": "medium",
         }),
       );
     }
@@ -442,8 +462,46 @@ class AiService {
     bool Function()? shouldCancel,
   }) async {
     final apiKey = await getGroqApiKey();
+    final worker = WorkerApiClient();
+    final hasServerAuth = worker.isConfigured && ((await worker.getToken())?.isNotEmpty ?? false);
+
+    // If user is signed in without a BYOK key, route Agent chat through Go server
+    if ((apiKey == null || apiKey.isEmpty) && hasServerAuth) {
+      final saveHistory = await getSaveHistory();
+      if (saveHistory) {
+        await _dbService.addChatMessage(
+          'user',
+          displayMessage ?? userMessage,
+          'server-go',
+          sessionId: sessionId,
+        );
+      }
+      final historyText = recentHistory
+          .where((m) => (m['message'] ?? '').isNotEmpty)
+          .map((m) => '${m['role'] == 'model' ? 'Trợ lý' : 'Người dùng'}: ${m['message']}')
+          .join('\n');
+      final fullPrompt = historyText.isNotEmpty
+          ? 'Lịch sử hội thoại gần đây:\n$historyText\n\nCâu hỏi mới: $userMessage'
+          : userMessage;
+      final res = await worker.sendAiChat(
+        prompt: fullPrompt,
+        systemPrompt:
+            'Bạn là trợ lý AI thông minh tích hợp trong ứng dụng ghi chú bảo mật Inkveil. '
+            'Trả lời ngắn gọn, tự nhiên, chính xác bằng ngôn ngữ người dùng sử dụng.',
+        modelTier: 'fast',
+        maxTokens: 1024,
+        temperature: 0.5,
+      );
+      final answer = (res['reply'] ?? '').toString().trim();
+      final modelName = (res['model'] ?? 'server-go').toString();
+      if (saveHistory) {
+        await _dbService.addChatMessage('model', answer, modelName, sessionId: sessionId);
+      }
+      return (answer: answer, citations: const <Note>[], actions: const <String>[]);
+    }
+
     if (apiKey == null || apiKey.isEmpty) {
-      throw Exception('Chưa có Groq API Key. Vui lòng nhập Groq API Key trong Cài đặt.');
+      throw Exception('Vui lòng đăng nhập tài khoản Inkveil để dùng AI từ máy chủ.');
     }
 
     final saveHistory = await getSaveHistory();

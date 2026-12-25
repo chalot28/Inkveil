@@ -151,6 +151,7 @@ class IndexedTodoItem {
   final int startOffset;
   final int endOffset;
   final bool fromAi;
+  final bool isCompleted;
 
   const IndexedTodoItem({
     required this.text,
@@ -158,6 +159,7 @@ class IndexedTodoItem {
     required this.startOffset,
     required this.endOffset,
     this.fromAi = false,
+    this.isCompleted = false,
   });
 }
 

@@ -450,9 +450,13 @@ class _NoteListScreenState extends State<NoteListScreen> {
                             embedded: true,
                             onNoteSaved: (savedNote) {
                               if (!mounted) return;
-                              setState(() {
-                                _desktopSelectedNote = savedNote;
-                              });
+                              final changedMeta =
+                                  _desktopSelectedNote?.id != savedNote.id ||
+                                  _desktopSelectedNote?.title != savedNote.title;
+                              _desktopSelectedNote = savedNote;
+                              if (changedMeta) {
+                                setState(() {});
+                              }
                               _reloadLocalNotes();
                             },
                             onSavedInWorkspace: _reloadLocalNotes,

@@ -55,6 +55,8 @@ flutter:
     - assets/prompts/live_index_prompts.json
     - assets/icon/inkveil_mark.png
     - assets/icon/inkveil_wordmark.png
+    - assets/icon/inkveil_logo_color.png
+    - assets/icon/inkveil_logo_color_light.png
     - assets/models/vosk-model-small-vn/
     - assets/models/vosk-model-small-vn/am/
     - assets/models/vosk-model-small-vn/conf/

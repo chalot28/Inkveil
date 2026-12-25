@@ -140,12 +140,13 @@ jobs:
           SYNC_WORKER_URL: ${{ secrets.SYNC_WORKER_URL }}
           APP_SIGNING_SECRET: ${{ secrets.APP_SIGNING_SECRET }}
         run: |
-          DART_DEFINES=""
+          if [ -z "$APP_SIGNING_SECRET" ]; then
+            echo "::error::Missing required GitHub secret APP_SIGNING_SECRET"
+            exit 1
+          fi
+          DART_DEFINES="--dart-define=APP_SIGNING_SECRET=$APP_SIGNING_SECRET"
           if [ -n "$SYNC_WORKER_URL" ]; then
             DART_DEFINES="$DART_DEFINES --dart-define=SYNC_WORKER_URL=$SYNC_WORKER_URL"
-          fi
-          if [ -n "$APP_SIGNING_SECRET" ]; then
-            DART_DEFINES="$DART_DEFINES --dart-define=APP_SIGNING_SECRET=$APP_SIGNING_SECRET"
           fi
           flutter build apk --release $DART_DEFINES
           flutter build appbundle --release $DART_DEFINES
@@ -221,12 +222,13 @@ jobs:
           SYNC_WORKER_URL: ${{ secrets.SYNC_WORKER_URL }}
           APP_SIGNING_SECRET: ${{ secrets.APP_SIGNING_SECRET }}
         run: |
-          DART_DEFINES=""
+          if [ -z "$APP_SIGNING_SECRET" ]; then
+            echo "::error::Missing required GitHub secret APP_SIGNING_SECRET"
+            exit 1
+          fi
+          DART_DEFINES="--dart-define=APP_SIGNING_SECRET=$APP_SIGNING_SECRET"
           if [ -n "$SYNC_WORKER_URL" ]; then
             DART_DEFINES="$DART_DEFINES --dart-define=SYNC_WORKER_URL=$SYNC_WORKER_URL"
-          fi
-          if [ -n "$APP_SIGNING_SECRET" ]; then
-            DART_DEFINES="$DART_DEFINES --dart-define=APP_SIGNING_SECRET=$APP_SIGNING_SECRET"
           fi
           flutter build linux --release $DART_DEFINES
 
@@ -332,9 +334,12 @@ jobs:
           SYNC_WORKER_URL: ${{ secrets.SYNC_WORKER_URL }}
           APP_SIGNING_SECRET: ${{ secrets.APP_SIGNING_SECRET }}
         run: |
-          $args = @("build", "windows", "--release")
+          if (-not $env:APP_SIGNING_SECRET) {
+            Write-Error "Missing required GitHub secret APP_SIGNING_SECRET"
+            exit 1
+          }
+          $args = @("build", "windows", "--release", "--dart-define=APP_SIGNING_SECRET=$($env:APP_SIGNING_SECRET)")
           if ($env:SYNC_WORKER_URL) { $args += "--dart-define=SYNC_WORKER_URL=$($env:SYNC_WORKER_URL)" }
-          if ($env:APP_SIGNING_SECRET) { $args += "--dart-define=APP_SIGNING_SECRET=$($env:APP_SIGNING_SECRET)" }
           flutter @args
 
       - name: Ensure Inno Setup & WiX Toolset are installed

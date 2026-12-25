@@ -18,12 +18,18 @@ import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/update_dialog.dart';
 import 'archive_screen.dart';
 import 'login_screen.dart';
+import 'plans_screen.dart';
 import 'vpn_settings_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final ThemeProvider themeProvider;
+  final VoidCallback? onOpenPlans;
 
-  const SettingsScreen({super.key, required this.themeProvider});
+  const SettingsScreen({
+    super.key,
+    required this.themeProvider,
+    this.onOpenPlans,
+  });
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -42,20 +48,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _isSyncing = false;
   DateTime? _lastSyncTime;
   bool _isColorPickerExpanded = false;
-  bool _isAiExpanded = false;
 
   // Cloud Quota State
   int? _usedBytes;
   int _quotaBytes = 100 * 1024 * 1024;
   bool _isLoadingQuota = false;
 
+  // AI Credit Quota State
+  String _aiPlanName = 'Standard';
+  int _aiCreditsUsed = 0;
+  int _aiCreditsLimit = 300;
+  String? _aiResetAt;
+  bool _aiQuotaLoaded = false;
+
   // AI Settings State
-  String _apiKey = '';
   bool _saveHistory = false;
   bool _isLoadingAiSettings = true;
-  final TextEditingController _apiKeyController = TextEditingController();
-  String _groqApiKey = '';
-  final TextEditingController _groqApiKeyController = TextEditingController();
 
   @override
   void initState() {
@@ -65,8 +73,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
-    _apiKeyController.dispose();
-    _groqApiKeyController.dispose();
     super.dispose();
   }
 
@@ -74,6 +80,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _currentUser = await _authService.getCurrentUser();
     await _loadAiSettings();
     await _fetchCloudQuota();
+    await _fetchAiQuota();
+  }
+
+  Future<void> _fetchAiQuota() async {
+    if (_currentUser == null || !_workerClient.isConfigured) {
+      if (mounted) setState(() => _aiQuotaLoaded = false);
+      return;
+    }
+    try {
+      final q = await _workerClient.getAiQuota();
+      if (!mounted) return;
+      setState(() {
+        _aiPlanName = (q['plan_name'] ?? q['plan'] ?? 'Standard').toString();
+        _aiCreditsUsed = (q['credits_used'] as num?)?.toInt() ?? 0;
+        _aiCreditsLimit = (q['credits_limit'] as num?)?.toInt() ?? 300;
+        _aiResetAt = q['reset_at']?.toString();
+        _aiQuotaLoaded = true;
+      });
+    } catch (_) {
+      // Keep default fallback values if server doesn't expose /api/ai/quota yet
+      if (mounted) setState(() => _aiQuotaLoaded = false);
+    }
   }
 
   Future<void> _fetchCloudQuota() async {
@@ -109,49 +137,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _loadAiSettings() async {
-    final key = await _aiService.getApiKey();
-    final groqKey = await _aiService.getGroqApiKey();
     final history = await _aiService.getSaveHistory();
 
     if (!mounted) return;
     setState(() {
-      _apiKey = key ?? '';
-      _apiKeyController.text = _apiKey;
-      _groqApiKey = groqKey ?? '';
-      _groqApiKeyController.text = _groqApiKey;
       _saveHistory = history;
       _isLoadingAiSettings = false;
     });
-  }
-
-  Future<void> _saveApiKey(String key) async {
-    await _aiService.saveApiKey(key);
-    setState(() => _apiKey = key);
-    if (mounted) AppSnackBar.success(context, 'Đã lưu Gemini API Key');
-  }
-
-  Future<void> _deleteApiKey() async {
-    await _aiService.deleteApiKey();
-    setState(() {
-      _apiKey = '';
-      _apiKeyController.clear();
-    });
-    if (mounted) AppSnackBar.success(context, 'Đã xóa Gemini API Key');
-  }
-
-  Future<void> _saveGroqApiKey(String key) async {
-    await _aiService.saveGroqApiKey(key);
-    setState(() => _groqApiKey = key);
-    if (mounted) AppSnackBar.success(context, 'Đã lưu Groq API Key');
-  }
-
-  Future<void> _deleteGroqApiKey() async {
-    await _aiService.deleteGroqApiKey();
-    setState(() {
-      _groqApiKey = '';
-      _groqApiKeyController.clear();
-    });
-    if (mounted) AppSnackBar.success(context, 'Đã xóa Groq API Key');
   }
 
   Future<void> _performManualSync() async {
@@ -234,12 +226,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _buildConnectionSurface(theme, cs),
                 const SizedBox(height: 20),
 
-                _buildSectionLabel(theme, cs, 'Bảo mật & AI'),
-                _buildSecurityAndAiSurface(theme, cs),
+                _buildSectionLabel(theme, cs, 'Bảo mật'),
+                _buildSecuritySurface(theme, cs),
                 const SizedBox(height: 20),
 
                 _buildSectionLabel(theme, cs, 'Cập nhật phần mềm'),
                 _buildUpdateSurface(theme, cs),
+                const SizedBox(height: 20),
+
+                _buildSectionLabel(theme, cs, 'Trí tuệ nhân tạo'),
+                _buildAiQuotaSurface(theme, cs),
                 const SizedBox(height: 24),
 
                 Center(
@@ -276,8 +272,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             _buildSectionLabel(theme, cs, 'Kết nối'),
                             _buildConnectionSurface(theme, cs),
                             const SizedBox(height: 22),
-                            _buildSectionLabel(theme, cs, 'Cập nhật phần mềm'),
-                            _buildUpdateSurface(theme, cs),
+                            _buildSectionLabel(theme, cs, 'Trí tuệ nhân tạo'),
+                            _buildAiQuotaSurface(theme, cs),
                           ],
                         ),
                       ),
@@ -286,8 +282,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            _buildSectionLabel(theme, cs, 'Bảo mật & AI'),
-                            _buildSecurityAndAiSurface(theme, cs),
+                            _buildSectionLabel(theme, cs, 'Bảo mật'),
+                            _buildSecuritySurface(theme, cs),
+                            const SizedBox(height: 22),
+                            _buildSectionLabel(theme, cs, 'Cập nhật phần mềm'),
+                            _buildUpdateSurface(theme, cs),
                           ],
                         ),
                       ),
@@ -347,7 +346,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         leading: Icon(Icons.system_update_rounded, color: cs.primary),
         title: const Text('Kiểm tra cập nhật'),
-        subtitle: Text('Phiên bản hiện tại: v${UpdateService.currentVersion}'),
+        subtitle: Text('Hiện tại: v${UpdateService.currentVersion}'),
         trailing: _isCheckingUpdate
             ? const SizedBox(
                 width: 20,
@@ -356,6 +355,146 @@ class _SettingsScreenState extends State<SettingsScreen> {
               )
             : const Icon(Icons.chevron_right_rounded),
         onTap: _isCheckingUpdate ? null : _handleCheckForUpdate,
+      ),
+    );
+  }
+
+  Widget _buildAiQuotaSurface(ThemeData theme, ColorScheme cs) {
+    final isLoggedIn = _currentUser != null;
+    final planLabel = isLoggedIn ? _aiPlanName : 'Free';
+    final usedCredits = isLoggedIn ? _aiCreditsUsed : 0;
+    final maxCredits = isLoggedIn ? _aiCreditsLimit : 0;
+    final progress = maxCredits > 0 ? (usedCredits / maxCredits).clamp(0.0, 1.0) : 0.0;
+    String resetSuffix = '';
+    if (_aiResetAt != null && _aiResetAt!.isNotEmpty) {
+      final parsed = DateTime.tryParse(_aiResetAt!);
+      if (parsed != null) {
+        resetSuffix = ' • Làm mới ${DateFormat('dd/MM').format(parsed.toLocal())}';
+      }
+    }
+    final statusText = isLoggedIn
+        ? (_aiQuotaLoaded
+            ? 'Còn ${maxCredits - usedCredits < 0 ? 0 : maxCredits - usedCredits} credits$resetSuffix'
+            : 'Chờ kết nối máy chủ AI')
+        : 'Đăng nhập để sử dụng AI';
+
+    return Container(
+      decoration: _surfaceDecoration(cs),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    InkveilAiMark(
+                      size: 26,
+                      color: isLoggedIn ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Gói $planLabel',
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            statusText,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isLoggedIn
+                            ? cs.primaryContainer
+                            : cs.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        isLoggedIn ? '$usedCredits / $maxCredits cr' : 'Khóa',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: isLoggedIn
+                              ? cs.onPrimaryContainer
+                              : cs.onSurfaceVariant,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(999),
+                        child: LinearProgressIndicator(
+                          value: progress,
+                          minHeight: 6,
+                          backgroundColor: cs.surfaceContainerHighest
+                              .withValues(alpha: 0.7),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    FilledButton.tonal(
+                      onPressed: () {
+                        if (widget.onOpenPlans != null) {
+                          widget.onOpenPlans!();
+                          return;
+                        }
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => PlansScreen(
+                              currentPlanId: _aiPlanName,
+                              isLoggedIn: isLoggedIn,
+                            ),
+                          ),
+                        );
+                      },
+                      style: FilledButton.styleFrom(
+                        shape: const StadiumBorder(),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 6,
+                        ),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: const Text('Nâng cấp'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          Divider(
+            height: 1,
+            indent: 16,
+            endIndent: 16,
+            color: cs.outlineVariant.withValues(alpha: 0.4),
+          ),
+          _buildAiControls(theme, cs),
+        ],
       ),
     );
   }
@@ -728,7 +867,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildSecurityAndAiSurface(ThemeData theme, ColorScheme cs) {
+  Widget _buildSecuritySurface(ThemeData theme, ColorScheme cs) {
     return Container(
       decoration: _surfaceDecoration(cs),
       clipBehavior: Clip.antiAlias,
@@ -742,7 +881,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               color: M3ETokens.vaultSafeEmerald,
             ),
             title: const Text('Veil Keep'),
-            subtitle: const Text('Chỉ lưu cục bộ'),
+            subtitle: const Text('Lưu cục bộ'),
             trailing: const Icon(Icons.chevron_right_rounded),
             onTap: () => Navigator.push(
               context,
@@ -780,8 +919,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 subtitle: Text(
                   isLinux
-                      ? 'Linux không hỗ trợ chặn chụp cứng'
-                      : 'Ngăn chụp & quay màn hình trên toàn bộ ứng dụng',
+                      ? 'Không hỗ trợ trên Linux'
+                      : 'Chặn chụp & quay màn hình',
                   style: isLinux
                       ? TextStyle(
                           color: cs.onSurfaceVariant.withValues(alpha: 0.55),
@@ -824,9 +963,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   color: blurOnUnfocus ? cs.primary : cs.onSurfaceVariant,
                 ),
                 title: const Text('Tự làm mờ khi rời cửa sổ'),
-                subtitle: const Text(
-                  'Làm mờ toàn bộ ứng dụng khi rời cửa sổ hoặc chuyển tab',
-                ),
+                subtitle: const Text('Làm mờ khi rời app hoặc chuyển tab'),
                 value: blurOnUnfocus,
                 onChanged: (value) async {
                   await ScreenSecurityService().setBlurOnUnfocus(value);
@@ -856,7 +993,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               color: M3ETokens.vaultSafeEmerald,
             ),
             title: const Text('Khóa mã hóa E2EE'),
-            subtitle: const Text('Tự động đồng bộ theo mật khẩu • Sao lưu / khôi phục thủ công'),
+            subtitle: const Text('Đồng bộ theo mật khẩu • Sao lưu thủ công'),
             trailing: const Icon(Icons.chevron_right_rounded),
             onTap: _showRecoveryKeyDialog,
           ),
@@ -872,7 +1009,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
               leading: Icon(Icons.password_rounded, color: cs.primary),
               title: const Text('Đổi mật khẩu tài khoản'),
-              subtitle: const Text('Tự động bọc lại khóa mã hóa cho mọi thiết bị'),
+              subtitle: const Text('Cập nhật khóa mã hóa tự động'),
               trailing: const Icon(Icons.chevron_right_rounded),
               onTap: _showChangePasswordDialog,
             ),
@@ -890,39 +1027,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 'Xóa tài khoản & dữ liệu đám mây',
                 style: TextStyle(color: cs.error),
               ),
-              subtitle: const Text('Xóa vĩnh viễn tài khoản và toàn bộ ghi chú trên server'),
+              subtitle: const Text('Xóa vĩnh viễn trên server & máy'),
               onTap: _showDeleteAccountDialog,
             ),
           ],
-          Divider(
-            height: 1,
-            indent: 54,
-            endIndent: 18,
-            color: cs.outlineVariant.withValues(alpha: 0.4),
-          ),
-          ListTile(
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
-            leading: InkveilAiMark(
-              size: 28,
-              color: cs.primary,
-            ),
-            title: const Text('Trí tuệ nhân tạo'),
-            subtitle: const Text('Khóa API & lịch sử chat'),
-            trailing: Icon(
-              _isAiExpanded
-                  ? Icons.keyboard_arrow_up_rounded
-                  : Icons.keyboard_arrow_down_rounded,
-            ),
-            onTap: () => setState(() => _isAiExpanded = !_isAiExpanded),
-          ),
-          AnimatedSize(
-            duration: M3ETokens.springDuration,
-            curve: M3ETokens.springCurve,
-            child: _isAiExpanded
-                ? _buildAiControls(theme, cs)
-                : const SizedBox.shrink(),
-          ),
         ],
       ),
     );
@@ -1205,74 +1313,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 4, 18, 16),
-      child: Column(
+      padding: const EdgeInsets.fromLTRB(16, 4, 10, 6),
+      child: Row(
         children: [
-          TextField(
-            controller: _apiKeyController,
-            obscureText: true,
-            obscuringCharacter: '•',
-            style: M3ETokens.monoStyle(fontSize: 13.5, color: cs.onSurface),
-            decoration: _m3eInput(
-              cs,
-              label: 'Gemini API Key',
-              suffix: _apiKeyController.text != _apiKey
-                  ? IconButton(
-                      icon: Icon(Icons.check_rounded, color: cs.primary),
-                      onPressed: () => _saveApiKey(_apiKeyController.text),
-                    )
-                  : (_apiKey.isNotEmpty
-                      ? IconButton(
-                          icon: Icon(Icons.delete_outline, color: cs.error),
-                          onPressed: _confirmDeleteApiKey,
-                        )
-                      : null),
+          Expanded(
+            child: InkWell(
+              onTap: () async {
+                final next = !_saveHistory;
+                await _aiService.setSaveHistory(next);
+                setState(() => _saveHistory = next);
+              },
+              borderRadius: BorderRadius.circular(10),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  children: [
+                    const Text(
+                      'Lưu lịch sử chat',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                    ),
+                    const Spacer(),
+                    Transform.scale(
+                      scale: 0.85,
+                      child: Switch(
+                        value: _saveHistory,
+                        onChanged: (value) async {
+                          await _aiService.setSaveHistory(value);
+                          setState(() => _saveHistory = value);
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-            onChanged: (_) => setState(() {}),
-            onSubmitted: _saveApiKey,
           ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _groqApiKeyController,
-            obscureText: true,
-            obscuringCharacter: '•',
-            style: M3ETokens.monoStyle(fontSize: 13.5, color: cs.onSurface),
-            decoration: _m3eInput(
-              cs,
-              label: 'Groq API Key',
-              suffix: _groqApiKeyController.text != _groqApiKey
-                  ? IconButton(
-                      icon: Icon(Icons.check_rounded, color: cs.primary),
-                      onPressed: () =>
-                          _saveGroqApiKey(_groqApiKeyController.text),
-                    )
-                  : (_groqApiKey.isNotEmpty
-                      ? IconButton(
-                          icon: Icon(Icons.delete_outline, color: cs.error),
-                          onPressed: _confirmDeleteGroqApiKey,
-                        )
-                      : null),
-            ),
-            onChanged: (_) => setState(() {}),
-            onSubmitted: _saveGroqApiKey,
-          ),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Lưu lịch sử chat'),
-            value: _saveHistory,
-            onChanged: (value) async {
-              await _aiService.setSaveHistory(value);
-              setState(() => _saveHistory = value);
-            },
-          ),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-              onPressed: _confirmClearHistory,
-              style: TextButton.styleFrom(foregroundColor: cs.error),
-              child: const Text('Xóa lịch sử chat'),
-            ),
+          const SizedBox(width: 4),
+          IconButton(
+            tooltip: 'Xóa lịch sử chat',
+            onPressed: _confirmClearHistory,
+            icon: Icon(Icons.delete_outline_rounded, color: cs.error, size: 20),
           ),
         ],
       ),
@@ -1331,54 +1411,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _currentUser = null;
       _usedBytes = null;
+      _aiQuotaLoaded = false;
+      _aiCreditsUsed = 0;
+      _aiCreditsLimit = 300;
+      _aiPlanName = 'Standard';
+      _aiResetAt = null;
     });
     AppSnackBar.success(
       context,
       result ? 'Đã đăng xuất và xóa dữ liệu' : 'Đã đăng xuất',
-    );
-  }
-
-  void _confirmDeleteApiKey() {
-    showDialog(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Text('Xóa Gemini API Key?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx),
-            child: const Text('Hủy'),
-          ),
-          TextButton(
-            onPressed: () {
-              _deleteApiKey();
-              Navigator.pop(dialogCtx);
-            },
-            child: const Text('Xóa', style: TextStyle(color: Colors.red)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _confirmDeleteGroqApiKey() {
-    showDialog(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Text('Xóa Groq API Key?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx),
-            child: const Text('Hủy'),
-          ),
-          TextButton(
-            onPressed: () {
-              _deleteGroqApiKey();
-              Navigator.pop(dialogCtx);
-            },
-            child: const Text('Xóa', style: TextStyle(color: Colors.red)),
-          ),
-        ],
-      ),
     );
   }
 

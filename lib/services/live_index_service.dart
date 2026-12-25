@@ -34,6 +34,8 @@ class LiveIndexService {
   // Keep batches small (2–3 blocks) so fast models maintain high plan/todo recall
   // and never drop trailing blocks or truncate JSON.
   static const int maxBoxesPerBatch = 2;
+  static const int maxTodosPerBox = 40;
+  static const int maxExistingPlansContext = 60;
   static const int superBoxTriggerCount = 12;
   static const int superBoxGroupSize = 10;
   static const double diffThresholdRatio = 0.22;
@@ -56,6 +58,7 @@ class LiveIndexService {
   String _lastRawDoc = '';
   List<IndexBox> _boxes = [];
   Map<String, IndexBox> _hashCache = {};
+  Set<String> _completedTodoKeys = {};
   String _globalSummary = '';
   int _aiCallCount = 0;
   int _tokensUsed = 0;
@@ -90,6 +93,7 @@ class LiveIndexService {
     _cooldownTimer?.cancel();
     _boxes = [];
     _hashCache = {};
+    _completedTodoKeys = {};
     _globalSummary = '';
     _aiCallCount = 0;
     _tokensUsed = 0;
@@ -146,6 +150,19 @@ class LiveIndexService {
     }
   }
 
+  /// Toggles completion state of an indexed todo item and persists it locally.
+  Future<void> toggleTodoCompleted(String todoText) async {
+    final key = _todoCompletionKey(todoText);
+    if (key.isEmpty) return;
+    if (_completedTodoKeys.contains(key)) {
+      _completedTodoKeys.remove(key);
+    } else {
+      _completedTodoKeys.add(key);
+    }
+    _emitSnapshot();
+    await _saveCache();
+  }
+
   /// Manually flush dirty boxes immediately (bypassing minBatch/cooldown).
   /// Pass [forceAll] to re-index all boxes even if already cached.
   Future<void> flushNow({bool forceAll = false}) async {
@@ -157,7 +174,7 @@ class LiveIndexService {
           .toList();
     }
 
-    final dirty = _boxes
+    var dirty = _boxes
         .where((b) =>
             (b.state != IndexBoxState.clean || !b.isAiIndexed) &&
             b.rawText.trim().isNotEmpty)
@@ -177,6 +194,28 @@ class LiveIndexService {
 
     _debounceTimer?.cancel();
     _cooldownTimer?.cancel();
+
+    // When user explicitly requests a full refresh, process every batch sequentially
+    // instead of stopping after the first 2 boxes.
+    if (forceAll) {
+      while (!_disposed && !_aiBlocked) {
+        dirty = _boxes
+            .where((b) =>
+                b.state != IndexBoxState.clean && b.rawText.trim().isNotEmpty)
+            .toList();
+        if (dirty.isEmpty) break;
+        final prevRemaining = dirty.length;
+        await _runBatchIndexing(dirty);
+        final nextRemaining = _boxes
+            .where((b) =>
+                b.state != IndexBoxState.clean && b.rawText.trim().isNotEmpty)
+            .length;
+        // Stop safely if a batch failed to make progress (API error / malformed JSON)
+        if (nextRemaining >= prevRemaining) break;
+      }
+      return;
+    }
+
     await _runBatchIndexing(dirty);
   }
 
@@ -227,7 +266,7 @@ class LiveIndexService {
                 })
             .toList();
 
-    final existingPlans = _collectDeduplicatedPlans(limit: 25);
+    final existingPlans = _collectDeduplicatedPlans(limit: maxExistingPlansContext);
 
     final openedBlocks = opened
         .map((b) => {
@@ -486,8 +525,8 @@ class LiveIndexService {
                 : prevText;
           }
         }
-        final snippet = b.rawText.length > 3200
-            ? '${b.rawText.substring(0, 3200)}...'
+        final snippet = b.rawText.length > 4500
+            ? '${b.rawText.substring(0, 4500)}...'
             : b.rawText;
         return {
           'id': b.id,
@@ -512,7 +551,7 @@ class LiveIndexService {
 
       final existingPlans = _collectDeduplicatedPlans(
         excludeBoxIds: batchIds,
-        limit: 25,
+        limit: maxExistingPlansContext,
       );
 
       final userPrompt = jsonEncode({
@@ -610,14 +649,14 @@ class LiveIndexService {
         final aiTodos = (data['todos'] as List?)
                 ?.map((e) => e.toString().trim())
                 .where((e) => e.isNotEmpty)
-                .take(10)
+                .take(maxTodosPerBox)
                 .toList() ??
             const <String>[];
 
-        final mergedTodos = _dedupeTodos([
-          ...aiTodos,
-          ...b.todos,
-        ], existingAgainst: existingPlans);
+        final mergedTodos = _dedupeTodos(
+          aiTodos.isNotEmpty ? aiTodos : b.todos,
+          existingAgainst: existingPlans,
+        );
 
         final indexed = b.copyWith(
           label: label,
@@ -686,13 +725,15 @@ class LiveIndexService {
     final todos = <IndexedTodoItem>[];
     for (final box in _boxes) {
       for (final t in box.todos) {
+        final range = _resolveTodoLineOffset(box, t);
         todos.add(
           IndexedTodoItem(
             text: t,
             boxId: box.id,
-            startOffset: box.startOffset,
-            endOffset: box.endOffset,
+            startOffset: range.start,
+            endOffset: range.end,
             fromAi: box.isAiIndexed,
+            isCompleted: _completedTodoKeys.contains(_todoCompletionKey(t)),
           ),
         );
       }
@@ -937,7 +978,8 @@ class LiveIndexService {
   // === Local Lazy Ranker (0 Token) ===
 
   List<IndexBox> _rankBoxesLocally(String query, List<IndexBox> boxes) {
-    final qTokens = _foldVietnamese(query)
+    final qFolded = _foldVietnamese(query).trim();
+    final qTokens = qFolded
         .split(RegExp(r'[^a-z0-9]+'))
         .where((t) => t.length >= 2)
         .toSet();
@@ -947,12 +989,20 @@ class LiveIndexService {
     }
 
     final scored = boxes.map((b) {
-      final metaText = _foldVietnamese(
-        '${b.label} ${b.gist} ${b.tags.join(' ')} ${b.todos.join(' ')}',
-      );
+      final labelText = _foldVietnamese(b.label);
+      final tagsText = _foldVietnamese(b.tags.join(' '));
+      final bodyMetaText = _foldVietnamese('${b.gist} ${b.todos.join(' ')}');
       var score = 0;
+
+      if (qFolded.length >= 4) {
+        if (labelText.contains(qFolded)) score += 8;
+        if (bodyMetaText.contains(qFolded)) score += 5;
+      }
+
       for (final token in qTokens) {
-        if (metaText.contains(token)) score += 3;
+        if (labelText.contains(token)) score += 4;
+        if (tagsText.contains(token)) score += 3;
+        if (bodyMetaText.contains(token)) score += 2;
       }
       // Small boost for boxes with todos when user asks about action plans
       if (b.todos.isNotEmpty &&
@@ -997,6 +1047,13 @@ class LiveIndexService {
       _aiCallCount = (data['aiCallCount'] as num?)?.toInt() ?? 0;
       _tokensUsed = (data['tokensUsed'] as num?)?.toInt() ?? 0;
       _tokensSaved = (data['tokensSaved'] as num?)?.toInt() ?? 0;
+      final completedList = data['completedTodos'];
+      if (completedList is List) {
+        _completedTodoKeys = completedList
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toSet();
+      }
       final list = data['boxes'];
       if (list is List) {
         for (final item in list) {
@@ -1021,6 +1078,7 @@ class LiveIndexService {
         'aiCallCount': _aiCallCount,
         'tokensUsed': _tokensUsed,
         'tokensSaved': _tokensSaved,
+        'completedTodos': _completedTodoKeys.toList(),
         'boxes': _boxes.where((b) => b.isAiIndexed).map((b) => b.toPersistedJson()).toList(),
       });
       await _dbService.saveAiSetting(_cacheKey, payload);
@@ -1095,7 +1153,7 @@ class LiveIndexService {
 
   List<String> _collectDeduplicatedPlans({
     Set<int> excludeBoxIds = const {},
-    int limit = 25,
+    int limit = maxExistingPlansContext,
   }) {
     final collected = <String>[];
     for (final b in _boxes) {
@@ -1121,9 +1179,62 @@ class LiveIndexService {
       if (_isNearDuplicateTodo(clean, existingAgainst)) continue;
       if (_isNearDuplicateTodo(clean, result)) continue;
       result.add(clean);
-      if (result.length >= 10) break;
+      if (result.length >= maxTodosPerBox) break;
     }
     return result;
+  }
+
+  static String _todoCompletionKey(String text) =>
+      _foldVietnamese(text).replaceAll(RegExp(r'\s+'), ' ').trim();
+
+  static ({int start, int end}) _resolveTodoLineOffset(IndexBox box, String todoText) {
+    final raw = box.rawText;
+    if (raw.isEmpty) return (start: box.startOffset, end: box.endOffset);
+
+    final todoTokens = _foldVietnamese(todoText)
+        .split(RegExp(r'[^a-z0-9]+'))
+        .where((t) => t.length >= 2)
+        .toSet();
+    if (todoTokens.isEmpty) return (start: box.startOffset, end: box.endOffset);
+
+    var bestScore = 0.0;
+    var bestStart = box.startOffset;
+    var bestEnd = box.endOffset;
+    var cursor = 0;
+
+    while (cursor < raw.length) {
+      final nl = raw.indexOf('\n', cursor);
+      final lineEnd = nl == -1 ? raw.length : nl;
+      final line = raw.substring(cursor, lineEnd);
+      final trimmed = line.trim();
+      if (trimmed.isNotEmpty) {
+        final lineTokens = _foldVietnamese(trimmed)
+            .split(RegExp(r'[^a-z0-9]+'))
+            .where((t) => t.length >= 2)
+            .toSet();
+        if (lineTokens.isNotEmpty) {
+          final inter = todoTokens.intersection(lineTokens).length;
+          if (inter > 0) {
+            // Favor lines where most todo words appear (handles typo fixes cleanly)
+            final recall = inter / todoTokens.length;
+            final precision = inter / lineTokens.length;
+            final score = (recall * 0.7) + (precision * 0.3);
+            if (score > bestScore) {
+              bestScore = score;
+              final leadingSpaces = line.indexOf(trimmed);
+              bestStart = box.startOffset + cursor + (leadingSpaces >= 0 ? leadingSpaces : 0);
+              bestEnd = bestStart + trimmed.length;
+            }
+          }
+        }
+      }
+      cursor = nl == -1 ? raw.length : nl + 1;
+    }
+
+    if (bestScore >= 0.25) {
+      return (start: bestStart, end: bestEnd);
+    }
+    return (start: box.startOffset, end: box.endOffset);
   }
 
   static bool _isNearDuplicateTodo(String candidate, List<String> pool) {

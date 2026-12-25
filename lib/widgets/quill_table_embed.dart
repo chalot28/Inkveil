@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 
 int _tableIdCounter = 0;
@@ -776,6 +777,32 @@ class _InteractiveTableWidgetState extends State<_InteractiveTableWidget> {
     _focusNodes[r][c].requestFocus();
   }
 
+  Future<void> _pasteIntoCell(int r, int c) async {
+    if (widget.readOnly) return;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.isEmpty || !mounted) return;
+    if (r >= _controllers.length || c >= _controllers[r].length) return;
+
+    final controller = _controllers[r][c];
+    final current = controller.text;
+    final sel = controller.selection;
+    final start =
+        sel.isValid ? sel.start.clamp(0, current.length) : current.length;
+    final end =
+        sel.isValid ? sel.end.clamp(start, current.length) : current.length;
+    final nextText = current.replaceRange(start, end, text);
+    final nextOffset = start + text.length;
+
+    controller.value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: nextOffset),
+    );
+    _data = _data.copyWithCell(r, c, nextText);
+    _isDirty = true;
+    _scheduleFlush();
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -852,53 +879,80 @@ class _InteractiveTableWidgetState extends State<_InteractiveTableWidget> {
                                       )
                                     : null,
                                 children: List.generate(_data.colCount, (c) {
-                                  return TextField(
-                                    key: ValueKey(
-                                        'cell_${widget.tableId}_${r}_$c'),
-                                    controller: _controllers[r][c],
-                                    focusNode: _focusNodes[r][c],
-                                    readOnly: widget.readOnly,
-                                    minLines: 1,
-                                    maxLines: isHeader ? 2 : 5,
-                                    textInputAction: TextInputAction.next,
-                                    style: TextStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: isHeader
-                                          ? FontWeight.w600
-                                          : FontWeight.w400,
-                                      color: isHeader
-                                          ? cs.onPrimaryContainer
-                                          : cs.onSurface,
-                                    ),
-                                    decoration: InputDecoration(
-                                      border: InputBorder.none,
-                                      isDense: true,
-                                      contentPadding:
-                                          const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 10,
+                                  return Shortcuts(
+                                    shortcuts: const <ShortcutActivator, Intent>{
+                                      SingleActivator(
+                                        LogicalKeyboardKey.keyV,
+                                        control: true,
+                                      ): PasteTextIntent(
+                                        SelectionChangedCause.keyboard,
                                       ),
-                                      hintText: '...',
-                                      hintStyle: TextStyle(
-                                        color:
-                                            cs.outline.withValues(alpha: 0.6),
+                                      SingleActivator(
+                                        LogicalKeyboardKey.keyV,
+                                        meta: true,
+                                      ): PasteTextIntent(
+                                        SelectionChangedCause.keyboard,
+                                      ),
+                                    },
+                                    child: Actions(
+                                      actions: <Type, Action<Intent>>{
+                                        PasteTextIntent:
+                                            CallbackAction<PasteTextIntent>(
+                                          onInvoke: (_) {
+                                            _pasteIntoCell(r, c);
+                                            return null;
+                                          },
+                                        ),
+                                      },
+                                      child: TextField(
+                                        key: ValueKey(
+                                            'cell_${widget.tableId}_${r}_$c'),
+                                        controller: _controllers[r][c],
+                                        focusNode: _focusNodes[r][c],
+                                        readOnly: widget.readOnly,
+                                        minLines: 1,
+                                        maxLines: isHeader ? 2 : 5,
+                                        textInputAction: TextInputAction.next,
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: isHeader
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                          color: isHeader
+                                              ? cs.onPrimaryContainer
+                                              : cs.onSurface,
+                                        ),
+                                        decoration: InputDecoration(
+                                          border: InputBorder.none,
+                                          isDense: true,
+                                          contentPadding:
+                                              const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 10,
+                                          ),
+                                          hintText: '...',
+                                          hintStyle: TextStyle(
+                                            color: cs.outline
+                                                .withValues(alpha: 0.6),
+                                          ),
+                                        ),
+                                        onChanged: (val) {
+                                          _data = _data.copyWithCell(r, c, val);
+                                          _isDirty = true;
+                                          _scheduleFlush();
+                                        },
+                                        onSubmitted: (_) {
+                                          if (c + 1 < _data.colCount) {
+                                            _focusCell(r, c + 1);
+                                          } else if (r + 1 < _data.rowCount) {
+                                            _focusCell(r + 1, 0);
+                                          } else {
+                                            _flushToDocument();
+                                            FocusScope.of(context).unfocus();
+                                          }
+                                        },
                                       ),
                                     ),
-                                    onChanged: (val) {
-                                      _data = _data.copyWithCell(r, c, val);
-                                      _isDirty = true;
-                                      _scheduleFlush();
-                                    },
-                                    onSubmitted: (_) {
-                                      if (c + 1 < _data.colCount) {
-                                        _focusCell(r, c + 1);
-                                      } else if (r + 1 < _data.rowCount) {
-                                        _focusCell(r + 1, 0);
-                                      } else {
-                                        _flushToDocument();
-                                        FocusScope.of(context).unfocus();
-                                      }
-                                    },
                                   );
                                 }),
                               );

@@ -13,7 +13,7 @@ import 'package:uuid/uuid.dart';
 /// - Signs every request with HMAC-SHA256 + timestamp + single-use nonce.
 class WorkerApiClient {
   static const String _jwtStorageKey = 'inkveil_worker_jwt_token_v1';
-  static const String defaultWorkerUrl = 'https://inkveil-server.chalot28.cv';
+  static const String defaultWorkerUrl = 'https://note-api-server-n1.chalot28.cv';
   static const String _envWorkerUrl = String.fromEnvironment('SYNC_WORKER_URL');
   static const String _envAppSecret = String.fromEnvironment('APP_SIGNING_SECRET');
 
@@ -24,6 +24,8 @@ class WorkerApiClient {
   final FlutterSecureStorage _secureStorage = const FlutterSecureStorage();
   final Uuid _uuid = const Uuid();
   String? lastAuthError;
+  String? lastAuthCode;
+  String? lastAuthEmail;
   String? lastError;
 
   String get baseUrl {
@@ -66,6 +68,7 @@ class WorkerApiClient {
 
     final headers = <String, String>{
       'Content-Type': 'application/json',
+      'User-Agent': 'Inkveil/1.0',
       'X-App-Timestamp': timestamp,
       'X-App-Nonce': nonce,
       'X-App-Signature': signature,
@@ -117,6 +120,9 @@ class WorkerApiClient {
     if (res.statusCode == 401) {
       return 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.';
     }
+    if (res.statusCode == 402) {
+      return 'Bạn đã hết lượt AI (credit) trong tháng này.';
+    }
     if (res.statusCode == 413) {
       return 'Đã vượt quá dung lượng đám mây (100 MiB text).';
     }
@@ -135,10 +141,12 @@ class WorkerApiClient {
   Future<Map<String, dynamic>?> register({
     required String username,
     required String password,
-    String? email,
+    required String email,
     String? encryptedMasterKey,
   }) async {
     lastAuthError = null;
+    lastAuthCode = null;
+    lastAuthEmail = null;
     final res = await sendSignedRequest(
       method: 'POST',
       path: '/api/auth/register',
@@ -146,7 +154,7 @@ class WorkerApiClient {
       body: {
         'username': username,
         'password': password,
-        if (email != null) 'email': email,
+        'email': email,
         if (encryptedMasterKey != null && encryptedMasterKey.isNotEmpty)
           'encrypted_master_key': encryptedMasterKey,
       },
@@ -154,7 +162,13 @@ class WorkerApiClient {
     if (res.statusCode == 201) {
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       final token = data['token'] as String?;
-      if (token != null) await saveToken(token);
+      if (token != null && token.isNotEmpty) {
+        await saveToken(token);
+      }
+      if (data['requires_otp'] == true) {
+        lastAuthCode = 'EMAIL_NOT_VERIFIED';
+        lastAuthEmail = data['email']?.toString() ?? email;
+      }
       return data;
     }
     lastAuthError = _extractErrorMessage(res, 'Lỗi đăng ký');
@@ -166,6 +180,8 @@ class WorkerApiClient {
     required String password,
   }) async {
     lastAuthError = null;
+    lastAuthCode = null;
+    lastAuthEmail = null;
     final res = await sendSignedRequest(
       method: 'POST',
       path: '/api/auth/login',
@@ -178,8 +194,91 @@ class WorkerApiClient {
       if (token != null) await saveToken(token);
       return data;
     }
+    if (res.statusCode == 403) {
+      try {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        if (data['code'] == 'EMAIL_NOT_VERIFIED' || data['requires_otp'] == true) {
+          lastAuthCode = 'EMAIL_NOT_VERIFIED';
+          lastAuthEmail = data['email']?.toString();
+        }
+      } catch (_) {}
+    }
     lastAuthError = _extractErrorMessage(res, 'Lỗi đăng nhập');
     return null;
+  }
+
+  Future<Map<String, dynamic>?> verifyEmailOtp({
+    required String email,
+    required String code,
+  }) async {
+    lastAuthError = null;
+    lastAuthCode = null;
+    final res = await sendSignedRequest(
+      method: 'POST',
+      path: '/api/auth/verify-email-otp',
+      requireAuth: false,
+      body: {'email': email.trim(), 'code': code.trim()},
+    );
+    if (res.statusCode == 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final token = data['token'] as String?;
+      if (token != null && token.isNotEmpty) {
+        await saveToken(token);
+      }
+      return data;
+    }
+    lastAuthError = _extractErrorMessage(res, 'Xác minh OTP thất bại');
+    return null;
+  }
+
+  Future<bool> resendEmailOtp({
+    required String email,
+    String purpose = 'verify_email',
+  }) async {
+    lastAuthError = null;
+    final res = await sendSignedRequest(
+      method: 'POST',
+      path: '/api/auth/resend-email-otp',
+      requireAuth: false,
+      body: {'email': email.trim(), 'purpose': purpose},
+    );
+    if (res.statusCode == 200) return true;
+    lastAuthError = _extractErrorMessage(res, 'Không thể gửi lại mã OTP');
+    return false;
+  }
+
+  Future<bool> forgotPassword({required String email}) async {
+    lastAuthError = null;
+    final res = await sendSignedRequest(
+      method: 'POST',
+      path: '/api/auth/forgot-password',
+      requireAuth: false,
+      body: {'email': email.trim()},
+    );
+    if (res.statusCode == 200) return true;
+    lastAuthError = _extractErrorMessage(res, 'Không thể gửi mã đặt lại mật khẩu');
+    return false;
+  }
+
+  Future<bool> resetPassword({
+    required String email,
+    required String code,
+    required String newPassword,
+  }) async {
+    lastAuthError = null;
+    final res = await sendSignedRequest(
+      method: 'POST',
+      path: '/api/auth/reset-password',
+      requireAuth: false,
+      body: {
+        'email': email.trim(),
+        'code': code.trim(),
+        'new_password': newPassword,
+      },
+    );
+    if (res.statusCode == 200) return true;
+    lastAuthError = _extractErrorMessage(res, 'Không thể đặt lại mật khẩu');
+    return false;
   }
 
   Future<bool> refreshToken() async {
@@ -253,6 +352,44 @@ class WorkerApiClient {
     final res = await sendSignedRequest(method: 'GET', path: '/api/quota');
     if (res.statusCode != 200) {
       lastError = _extractErrorMessage(res, 'Không thể tải dung lượng');
+      throw StateError(lastError!);
+    }
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  /// Fetches the authenticated user's AI subscription tier & monthly credit balance.
+  Future<Map<String, dynamic>> getAiQuota() async {
+    final res = await sendSignedRequest(method: 'GET', path: '/api/ai/quota');
+    if (res.statusCode != 200) {
+      lastError = _extractErrorMessage(res, 'Không thể tải hạn mức AI');
+      throw StateError(lastError!);
+    }
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  /// Sends a signed AI prompt through the Go server proxy (deducts server-side credits).
+  Future<Map<String, dynamic>> sendAiChat({
+    required String prompt,
+    String modelTier = 'fast',
+    String systemPrompt = '',
+    double? temperature,
+    int maxTokens = 1024,
+    bool jsonMode = false,
+  }) async {
+    final res = await sendSignedRequest(
+      method: 'POST',
+      path: '/api/ai/chat',
+      body: {
+        'prompt': prompt,
+        'model_tier': modelTier,
+        if (systemPrompt.isNotEmpty) 'system_prompt': systemPrompt,
+        if (temperature != null) 'temperature': temperature,
+        'max_tokens': maxTokens,
+        if (jsonMode) 'json_mode': true,
+      },
+    );
+    if (res.statusCode != 200) {
+      lastError = _extractErrorMessage(res, 'Không thể gọi AI từ máy chủ');
       throw StateError(lastError!);
     }
     return jsonDecode(res.body) as Map<String, dynamic>;

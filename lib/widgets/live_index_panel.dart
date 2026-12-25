@@ -109,7 +109,7 @@ class _LiveIndexPanelState extends State<LiveIndexPanel> {
                               _buildSectionHeader(
                                 cs,
                                 'Cần làm',
-                                count: snap.todos.length,
+                                badgeText: _todoCountLabel(snap.todos),
                               ),
                               const SizedBox(height: 8),
                               _buildTodoGroupCard(cs, isDark, snap.todos),
@@ -120,8 +120,8 @@ class _LiveIndexPanelState extends State<LiveIndexPanel> {
                               effectiveFilter == _IndexFilter.outline) ...[
                             _buildSectionHeader(
                               cs,
-                              'Mục lục',
-                              count: snap.boxes.length,
+                              'Các phần',
+                              badgeText: '${snap.boxes.length}',
                             ),
                             const SizedBox(height: 8),
                             ...snap.boxes.map(
@@ -202,24 +202,29 @@ class _LiveIndexPanelState extends State<LiveIndexPanel> {
             ),
           ],
           const Spacer(),
-          FilledButton.tonalIcon(
-            onPressed: snap.isIndexing || snap.boxes.isEmpty
-                ? null
-                : () => widget.service.flushNow(),
-            style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              minimumSize: const Size(0, 32),
-              visualDensity: VisualDensity.compact,
-              shape: const StadiumBorder(),
-              textStyle: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
+          Tooltip(
+            message: hasPending
+                ? 'Cập nhật các phần mới'
+                : 'Phân tích lại toàn bộ ghi chú',
+            child: FilledButton.tonalIcon(
+              onPressed: snap.isIndexing || snap.boxes.isEmpty
+                  ? null
+                  : () => widget.service.flushNow(forceAll: !hasPending),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                minimumSize: const Size(0, 32),
+                visualDensity: VisualDensity.compact,
+                shape: const StadiumBorder(),
+                textStyle: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
+              icon: snap.isIndexing
+                  ? M3ELoadingIndicator(size: 13, color: cs.onSecondaryContainer)
+                  : const Icon(Icons.refresh_rounded, size: 15),
+              label: Text(snap.isIndexing ? 'Đang cập nhật' : 'Cập nhật'),
             ),
-            icon: snap.isIndexing
-                ? M3ELoadingIndicator(size: 13, color: cs.onSecondaryContainer)
-                : const Icon(Icons.refresh_rounded, size: 15),
-            label: Text(snap.isIndexing ? 'Đang cập nhật' : 'Cập nhật'),
           ),
         ],
       ),
@@ -385,7 +390,7 @@ class _LiveIndexPanelState extends State<LiveIndexPanel> {
           const SizedBox(width: 6),
           chip(_IndexFilter.todos, 'Cần làm'),
           const SizedBox(width: 6),
-          chip(_IndexFilter.outline, 'Mục lục'),
+          chip(_IndexFilter.outline, 'Các phần'),
           if (snap.superBoxes.isNotEmpty) ...[
             const SizedBox(width: 6),
             chip(_IndexFilter.chapters, 'Chương'),
@@ -395,7 +400,17 @@ class _LiveIndexPanelState extends State<LiveIndexPanel> {
     );
   }
 
-  Widget _buildSectionHeader(ColorScheme cs, String title, {int? count}) {
+  String _todoCountLabel(List<IndexedTodoItem> todos) {
+    final done = todos.where((t) => t.isCompleted).length;
+    if (done == 0) return '${todos.length}';
+    return '$done/${todos.length}';
+  }
+
+  Widget _buildSectionHeader(
+    ColorScheme cs,
+    String title, {
+    String? badgeText,
+  }) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4),
       child: Row(
@@ -408,10 +423,10 @@ class _LiveIndexPanelState extends State<LiveIndexPanel> {
               color: cs.onSurfaceVariant,
             ),
           ),
-          if (count != null) ...[
+          if (badgeText != null && badgeText.isNotEmpty) ...[
             const SizedBox(width: 6),
             Text(
-              '$count',
+              badgeText,
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w500,
@@ -453,32 +468,54 @@ class _LiveIndexPanelState extends State<LiveIndexPanel> {
   }
 
   Widget _buildTodoRow(ColorScheme cs, IndexedTodoItem todo) {
+    final done = todo.isCompleted;
+
     return InkWell(
       onTap: () => widget.onJumpToOffset(todo.startOffset, todo.endOffset),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 9, 6, 9),
+        padding: const EdgeInsets.fromLTRB(6, 7, 6, 7),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(
-              Icons.check_box_outline_blank_rounded,
-              size: 18,
-              color: todo.fromAi ? cs.primary : cs.onSurfaceVariant,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                todo.text,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  height: 1.38,
-                  color: cs.onSurface,
+            Tooltip(
+              message: done ? 'Đánh dấu chưa xong' : 'Đánh dấu đã xong',
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => widget.service.toggleTodoCompleted(todo.text),
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Icon(
+                    done
+                        ? Icons.check_box_rounded
+                        : Icons.check_box_outline_blank_rounded,
+                    size: 18,
+                    color: done
+                        ? cs.primary.withValues(alpha: 0.72)
+                        : (todo.fromAi ? cs.primary : cs.onSurfaceVariant),
+                  ),
                 ),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: 2),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 5, bottom: 3),
+                child: Text(
+                  todo.text,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.4,
+                    decoration: done ? TextDecoration.lineThrough : null,
+                    decorationColor: cs.onSurfaceVariant.withValues(alpha: 0.6),
+                    color: done
+                        ? cs.onSurfaceVariant.withValues(alpha: 0.65)
+                        : cs.onSurface,
+                  ),
+                ),
               ),
             ),
             Tooltip(
-              message: 'Chèn vào ghi chú',
+              message: 'Thêm vào checklist ghi chú',
               child: IconButton(
                 onPressed: () => widget.onInsertTodo(todo.text),
                 icon: const Icon(Icons.add_rounded, size: 18),

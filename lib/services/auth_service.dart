@@ -28,6 +28,16 @@ class AuthService extends ChangeNotifier {
   final TursoService _tursoService = TursoService();
   final WorkerApiClient _workerClient = WorkerApiClient();
 
+  static final RegExp _gmailRegex = RegExp(
+    r'^[a-z0-9._%+-]+@(gmail\.com|googlemail\.com)$',
+    caseSensitive: false,
+  );
+
+  static bool isValidGmail(String email) => _gmailRegex.hasMatch(email.trim());
+
+  String? pendingOtpEmail;
+  bool requiresOtpVerification = false;
+
   Future<User?> getCurrentUser() async {
     if (_currentUser != null) return _currentUser;
 
@@ -91,8 +101,14 @@ class AuthService extends ChangeNotifier {
       }
 
       if (_workerClient.isConfigured) {
+        pendingOtpEmail = null;
+        requiresOtpVerification = false;
         final result = await _workerClient.login(username: username, password: password);
         if (result == null || result['user'] == null) {
+          if (_workerClient.lastAuthCode == 'EMAIL_NOT_VERIFIED') {
+            requiresOtpVerification = true;
+            pendingOtpEmail = _workerClient.lastAuthEmail;
+          }
           print('❌ Worker login failed');
           return false;
         }
@@ -174,12 +190,19 @@ class AuthService extends ChangeNotifier {
     }
   }
 
-  /// Register new user (Hashed with PBKDF2-SHA256 on Worker when configured)
-  Future<bool> register(String username, String password) async {
+  /// Register new user (Gmail-only + OTP verification via Go server & Resend)
+  Future<bool> register(String username, String password, {String? email}) async {
     try {
       print('📝 Registering user: $username');
+      pendingOtpEmail = null;
+      requiresOtpVerification = false;
 
       if (_workerClient.isConfigured) {
+        final cleanEmail = (email ?? '').trim().toLowerCase();
+        if (!isValidGmail(cleanEmail)) {
+          _workerClient.lastAuthError = 'Chỉ chấp nhận địa chỉ Gmail (@gmail.com).';
+          return false;
+        }
         String? wrappedMasterKey;
         try {
           wrappedMasterKey = await _encryptionService.wrapMasterKeyWithPassword(password);
@@ -189,12 +212,20 @@ class AuthService extends ChangeNotifier {
         final result = await _workerClient.register(
           username: username,
           password: password,
+          email: cleanEmail,
           encryptedMasterKey: wrappedMasterKey,
         );
-        if (result == null || result['user'] == null) {
+        if (result == null) {
           print('❌ Worker register failed');
           return false;
         }
+        if (result['requires_otp'] == true) {
+          requiresOtpVerification = true;
+          pendingOtpEmail = result['email']?.toString() ?? cleanEmail;
+          _workerClient.lastAuthError = result['message']?.toString();
+          return false;
+        }
+        if (result['user'] == null) return false;
         final u = result['user'] as Map<String, dynamic>;
         final user = User(
           id: u['id'].toString(),
@@ -322,18 +353,22 @@ class AuthService extends ChangeNotifier {
         print('✅ All user data deleted');
       }
 
-      // Sign out from Google if logged in with Google
-      if (await _googleSignIn.isSignedIn()) {
-        await _googleSignIn.signOut();
+      // Sign out from Google if supported on this platform and signed in
+      try {
+        if (await _googleSignIn.isSignedIn()) {
+          await _googleSignIn.signOut();
+        }
+      } catch (e) {
+        print('⚠️ Google Sign-Out skipped: $e');
       }
-
+    } catch (e) {
+      print('❌ Logout error: $e');
+    } finally {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_userKey);
       await _workerClient.clearToken();
       _currentUser = null;
       notifyListeners();
-    } catch (e) {
-      print('❌ Logout error: $e');
     }
   }
 
@@ -367,6 +402,92 @@ class AuthService extends ChangeNotifier {
     }
     await logout(deleteData: true);
     return true;
+  }
+
+  /// Verifies the 6-digit Gmail OTP and signs the user in on success.
+  Future<bool> verifyEmailOtp({
+    required String email,
+    required String code,
+    String? password,
+  }) async {
+    try {
+      final result = await _workerClient.verifyEmailOtp(email: email, code: code);
+      if (result == null || result['user'] == null) return false;
+      final u = result['user'] as Map<String, dynamic>;
+
+      if (password != null && password.isNotEmpty) {
+        final serverWrappedKey = u['encrypted_master_key'] as String?;
+        try {
+          if (serverWrappedKey != null && serverWrappedKey.isNotEmpty) {
+            await _encryptionService.unwrapAndInstallMasterKeyWithPassword(
+              password,
+              serverWrappedKey,
+            );
+          } else {
+            final wrapped = await _encryptionService.wrapMasterKeyWithPassword(password);
+            await _workerClient.uploadKeyBundle(wrapped);
+          }
+        } catch (e) {
+          print('⚠️ E2EE key sync warning after OTP: $e');
+        }
+      }
+
+      final user = User(
+        id: u['id'].toString(),
+        username: u['username'].toString(),
+        email: u['email']?.toString(),
+      );
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_userKey, jsonEncode(user.toJson()));
+      _currentUser = user;
+      pendingOtpEmail = null;
+      requiresOtpVerification = false;
+      await _migrateOrphanData(user.id);
+      notifyListeners();
+      return true;
+    } catch (e) {
+      _workerClient.lastAuthError = 'Lỗi xác minh OTP: $e';
+      return false;
+    }
+  }
+
+  Future<bool> resendEmailOtp({
+    required String email,
+    String purpose = 'verify_email',
+  }) async {
+    if (!isValidGmail(email)) {
+      _workerClient.lastAuthError = 'Chỉ chấp nhận địa chỉ Gmail (@gmail.com).';
+      return false;
+    }
+    return await _workerClient.resendEmailOtp(email: email, purpose: purpose);
+  }
+
+  Future<bool> forgotPassword(String email) async {
+    if (!isValidGmail(email)) {
+      _workerClient.lastAuthError = 'Chỉ chấp nhận địa chỉ Gmail (@gmail.com).';
+      return false;
+    }
+    return await _workerClient.forgotPassword(email: email);
+  }
+
+  Future<bool> resetPassword({
+    required String email,
+    required String code,
+    required String newPassword,
+  }) async {
+    if (!isValidGmail(email)) {
+      _workerClient.lastAuthError = 'Chỉ chấp nhận địa chỉ Gmail (@gmail.com).';
+      return false;
+    }
+    if (newPassword.length < 8) {
+      _workerClient.lastAuthError = 'Mật khẩu mới phải dài tối thiểu 8 ký tự.';
+      return false;
+    }
+    return await _workerClient.resetPassword(
+      email: email,
+      code: code,
+      newPassword: newPassword,
+    );
   }
 
   bool get isLoggedIn => _currentUser != null;

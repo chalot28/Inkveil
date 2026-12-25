@@ -4,8 +4,11 @@ import 'favorites_screen.dart';
 import 'archive_screen.dart';
 import 'settings_screen.dart';
 import 'gemini_screen.dart';
+import 'plans_screen.dart';
 import '../providers/theme_provider.dart';
+import '../services/auth_service.dart';
 import '../services/update_service.dart';
+import '../services/worker_api_client.dart';
 import '../theme/m3e_tokens.dart';
 import '../widgets/inkveil_ai_mark.dart';
 import '../widgets/update_dialog.dart';
@@ -22,12 +25,31 @@ class MainNavigationScreen extends StatefulWidget {
 class _MainNavigationScreenState extends State<MainNavigationScreen> {
   int _selectedIndex = 0;
   bool _isRailExtended = false;
+  bool _isLoggedIn = false;
+  String _planId = 'standard';
 
   @override
   void initState() {
     super.initState();
+    _refreshPlanState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _silentCheckForUpdates();
+    });
+  }
+
+  Future<void> _refreshPlanState() async {
+    final user = await AuthService().getCurrentUser();
+    String plan = 'standard';
+    if (user != null && WorkerApiClient().isConfigured) {
+      try {
+        final q = await WorkerApiClient().getAiQuota();
+        plan = (q['plan'] ?? 'standard').toString();
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() {
+      _isLoggedIn = user != null;
+      _planId = plan;
     });
   }
 
@@ -45,6 +67,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     setState(() {
       _selectedIndex = index;
     });
+    if (index == 5) {
+      _refreshPlanState();
+    }
   }
 
   List<Widget> get _screens => <Widget>[
@@ -55,7 +80,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         const FavoritesScreen(),
         const GeminiScreen(),
         const ArchiveScreen(),
-        SettingsScreen(themeProvider: widget.themeProvider),
+        SettingsScreen(
+          themeProvider: widget.themeProvider,
+          onOpenPlans: () => _onItemTapped(5),
+        ),
+        PlansScreen(
+          currentPlanId: _planId,
+          isLoggedIn: _isLoggedIn,
+        ),
       ];
 
   @override
@@ -121,11 +153,82 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 selectedIcon: Icon(Icons.settings),
                 label: Text('Cài đặt'),
               ),
+              const NavigationRailDestination(
+                icon: Icon(Icons.workspace_premium_outlined),
+                selectedIcon: Icon(Icons.workspace_premium_rounded),
+                label: Text('Nâng cấp gói'),
+              ),
             ],
+            trailing: Expanded(
+              child: Align(
+                alignment: Alignment.bottomLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 12, left: 4, right: 4),
+                  child: _buildActivePlanBadge(colorScheme),
+                ),
+              ),
+            ),
           ),
           VerticalDivider(width: 1, thickness: 1, color: colorScheme.outlineVariant.withValues(alpha: 0.25)),
           Expanded(child: _screens[_selectedIndex]),
         ],
+      ),
+    );
+  }
+
+  Widget _buildActivePlanBadge(ColorScheme colorScheme) {
+    final planName = !_isLoggedIn
+        ? 'Free'
+        : switch (_planId.toLowerCase()) {
+            'student_lite' => 'Student Lite',
+            'student_plus' => 'Student Plus',
+            'student_max' => 'Student Max',
+            'pro' => 'Pro',
+            'ultra' => 'Ultra',
+            _ => 'Standard',
+          };
+    final isPaid = _isLoggedIn &&
+        const {'student_lite', 'student_plus', 'student_max', 'pro', 'ultra'}
+            .contains(_planId.toLowerCase());
+    final bg = isPaid
+        ? colorScheme.primaryContainer
+        : colorScheme.surfaceContainerHigh;
+    final fg = isPaid ? colorScheme.onPrimaryContainer : colorScheme.onSurfaceVariant;
+    final icon = _isLoggedIn ? Icons.workspace_premium_rounded : Icons.person_outline_rounded;
+
+    return Tooltip(
+      message: 'Gói $planName',
+      child: Material(
+        color: bg,
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => _onItemTapped(5),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: _isRailExtended ? 14 : 10,
+              vertical: 8,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 16, color: fg),
+                if (_isRailExtended) ...[
+                  const SizedBox(width: 8),
+                  Text(
+                    planName,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: fg,
+                      letterSpacing: 0.1,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -159,11 +262,12 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       ),
     ];
 
+    final mobileIndex = _selectedIndex >= items.length ? items.length - 1 : _selectedIndex;
     return Scaffold(
-      body: _screens[_selectedIndex],
+      body: _screens[mobileIndex],
       bottomNavigationBar: _M3EBottomNavBar(
         items: items,
-        selectedIndex: _selectedIndex,
+        selectedIndex: mobileIndex,
         onSelected: _onItemTapped,
       ),
     );
