@@ -136,10 +136,10 @@ class UpdateService {
 
   static const String _envVersion = String.fromEnvironment(
     'APP_VERSION',
-    defaultValue: '1.4.1.4',
+    defaultValue: '',
   );
 
-  static String _resolvedVersion = _envVersion;
+  static String _resolvedVersion = _envVersion.isNotEmpty ? _envVersion : '1.4.1.6';
   static String _resolvedBuildNumber = '';
 
   /// Installed app version resolved from `package_info_plus` (or `APP_VERSION` in tests).
@@ -200,7 +200,9 @@ class UpdateService {
     if (!kIsWeb) {
       try {
         final info = await PackageInfo.fromPlatform();
-        if (info.version.trim().isNotEmpty) {
+        // Prefer CI-injected APP_VERSION (e.g. 1.4.1.5 from git tag) over pubspec's
+        // 3-part semver (e.g. 1.4.1) so the installed app matches its GitHub Release tag.
+        if (_envVersion.isEmpty && info.version.trim().isNotEmpty) {
           _resolvedVersion = info.version.trim();
         }
         _resolvedBuildNumber = info.buildNumber.trim();
