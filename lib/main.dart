@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
@@ -7,6 +8,7 @@ import 'services/turso_service.dart';
 import 'services/cleanup_service.dart';
 import 'services/auth_service.dart';
 import 'services/screen_security_service.dart';
+import 'services/update_service.dart';
 import 'screens/main_navigation_screen.dart';
 import 'providers/theme_provider.dart';
 import 'widgets/privacy_shield_overlay.dart';
@@ -42,6 +44,9 @@ Future<void> main() async {
 
   // Apply persisted global screenshot protection preference
   await ScreenSecurityService().initialize();
+
+  // Resolve real installed app version & configure native desktop updater (WinSparkle)
+  unawaited(UpdateService().initialize());
 
   runApp(const MyApp());
 }

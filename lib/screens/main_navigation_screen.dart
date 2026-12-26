@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'note_list_screen.dart';
 import 'favorites_screen.dart';
@@ -55,9 +56,32 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
 
   Future<void> _silentCheckForUpdates() async {
     try {
-      final info = await UpdateService().checkForUpdate(force: false);
+      final updateService = UpdateService();
+      await updateService.initialize();
+
+      // On Windows/macOS, let WinSparkle/Sparkle check natively in background when appcast exists.
+      if (Platform.isWindows || Platform.isMacOS) {
+        final handled = await updateService.tryNativeDesktopUpdate(inBackground: true);
+        if (handled) return;
+      }
+
+      final info = await updateService.checkForUpdate(force: false);
       if (!mounted || info == null) return;
-      await UpdateDialog.show(context, info);
+
+      // Show a non-blocking snackbar instead of ambushing the user with a locked popup.
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 7),
+          content: Text('Inkveil ${info.tagName} đã sẵn sàng để cập nhật.'),
+          action: SnackBarAction(
+            label: 'Xem',
+            onPressed: () {
+              if (mounted) UpdateDialog.show(context, info);
+            },
+          ),
+        ),
+      );
     } catch (_) {
       // Silent on startup when offline or rate-limited.
     }

@@ -43,6 +43,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final UpdateService _updateService = UpdateService();
 
   bool _isCheckingUpdate = false;
+  bool _autoCheckUpdates = true;
 
   User? _currentUser;
   bool _isSyncing = false;
@@ -78,6 +79,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _loadInitialData() async {
     _currentUser = await _authService.getCurrentUser();
+    final autoCheck = await _updateService.isAutoCheckEnabled();
+    if (mounted) setState(() => _autoCheckUpdates = autoCheck);
     await _loadAiSettings();
     await _fetchCloudQuota();
     await _fetchAiQuota();
@@ -314,6 +317,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (_isCheckingUpdate) return;
     setState(() => _isCheckingUpdate = true);
     try {
+      // On Windows/macOS, prefer native WinSparkle/Sparkle updater when appcast.xml is published.
+      if (Platform.isWindows || Platform.isMacOS) {
+        final handled = await _updateService.tryNativeDesktopUpdate(inBackground: false);
+        if (handled) return;
+      }
+
       final info = await _updateService.checkForUpdate(force: true);
       if (!mounted) return;
       if (info == null) {
@@ -340,21 +349,71 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget _buildUpdateSurface(ThemeData theme, ColorScheme cs) {
     return Container(
       decoration: _surfaceDecoration(cs),
-      child: ListTile(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
-        ),
-        leading: Icon(Icons.system_update_rounded, color: cs.primary),
-        title: const Text('Kiểm tra cập nhật'),
-        subtitle: Text('Hiện tại: v${UpdateService.currentVersion}'),
-        trailing: _isCheckingUpdate
-            ? const SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : const Icon(Icons.chevron_right_rounded),
-        onTap: _isCheckingUpdate ? null : _handleCheckForUpdate,
+      child: Column(
+        children: [
+          ValueListenableBuilder<AppUpdateInfo?>(
+            valueListenable: _updateService.availableUpdate,
+            builder: (context, pending, _) {
+              return ListTile(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.vertical(
+                    top: Radius.circular(M3ETokens.cardRadius),
+                  ),
+                ),
+                leading: Icon(Icons.system_update_rounded, color: cs.primary),
+                title: Row(
+                  children: [
+                    const Text('Kiểm tra cập nhật'),
+                    if (pending != null) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: cs.primaryContainer,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          pending.tagName,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: cs.onPrimaryContainer,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                subtitle: Text(
+                  'v${UpdateService.currentVersion} • ${UpdateService.platformEngineLabel}',
+                ),
+                trailing: _isCheckingUpdate
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.chevron_right_rounded),
+                onTap: _isCheckingUpdate ? null : _handleCheckForUpdate,
+              );
+            },
+          ),
+          Divider(height: 1, indent: 56, color: cs.outlineVariant.withValues(alpha: 0.35)),
+          SwitchListTile(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.vertical(
+                bottom: Radius.circular(M3ETokens.cardRadius),
+              ),
+            ),
+            secondary: Icon(Icons.autorenew_rounded, color: cs.onSurfaceVariant),
+            title: const Text('Tự động kiểm tra cập nhật'),
+            subtitle: const Text('Kiểm tra nền mỗi 12 giờ khi mở ứng dụng'),
+            value: _autoCheckUpdates,
+            onChanged: (value) async {
+              setState(() => _autoCheckUpdates = value);
+              await _updateService.setAutoCheckEnabled(value);
+            },
+          ),
+        ],
       ),
     );
   }
