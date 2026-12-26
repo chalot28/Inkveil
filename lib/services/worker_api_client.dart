@@ -117,6 +117,13 @@ class WorkerApiClient {
   }
 
   String _extractErrorMessage(http.Response res, String fallback) {
+    try {
+      final err = jsonDecode(res.body);
+      if (err is Map && err['error'] != null) {
+        final msg = err['error'].toString().trim();
+        if (msg.isNotEmpty) return msg;
+      }
+    } catch (_) {}
     if (res.statusCode == 401) {
       return 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.';
     }
@@ -129,12 +136,6 @@ class WorkerApiClient {
     if (res.statusCode == 429) {
       return 'Thao tác quá nhiều lần. Vui lòng thử lại sau ít phút.';
     }
-    try {
-      final err = jsonDecode(res.body);
-      if (err is Map && err['error'] != null) {
-        return err['error'].toString();
-      }
-    } catch (_) {}
     return '$fallback (${res.statusCode})';
   }
 
