@@ -29,8 +29,71 @@ class _UpdateDialogState extends State<UpdateDialog> {
   String? _errorText;
   bool _finished = false;
   bool _shouldExit = false;
+  bool _installStarted = false;
+  String? _downloadedPath;
+
+  String _formatCleanNotes(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return 'Đã có phiên bản ${widget.info.tagName} với các cải tiến và bản sửa lỗi mới.';
+    }
+    final lines = <String>[];
+    for (final line in trimmed.split('\n')) {
+      final l = line.trim();
+      if (l.isEmpty) continue;
+      // Stop before the auto-generated platform download tables / checksums
+      if (l.startsWith('### Android') ||
+          l.startsWith('### Windows') ||
+          l.startsWith('### Linux') ||
+          l.startsWith('### Verify Checksums') ||
+          l.startsWith('|')) {
+        break;
+      }
+      if (l.startsWith('## ')) continue;
+      if (l.toLowerCase().contains('cross-platform release built and verified')) {
+        continue;
+      }
+      lines.add(l.replaceAll(RegExp(r'^[-*]\s+'), '• '));
+    }
+    if (lines.isEmpty) {
+      return 'Đã có phiên bản ${widget.info.tagName} với các cải tiến và bản sửa lỗi mới.';
+    }
+    return lines.join('\n');
+  }
+
+  Future<void> _launchInstaller(String filePath) async {
+    setState(() {
+      _isWorking = true;
+      _errorText = null;
+      _statusText = 'Đang mở trình cài đặt...';
+      _progress = null;
+    });
+
+    try {
+      final result = await _service.installUpdate(widget.info, filePath);
+      if (!mounted) return;
+      setState(() {
+        _isWorking = false;
+        _finished = true;
+        _installStarted = result.started;
+        _shouldExit = result.shouldExitApp;
+        _statusText = result.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isWorking = false;
+        _errorText = e.toString().replaceFirst('Bad state: ', '');
+      });
+    }
+  }
 
   Future<void> _startUpdate() async {
+    if (_downloadedPath != null && File(_downloadedPath!).existsSync()) {
+      await _launchInstaller(_downloadedPath!);
+      return;
+    }
+
     setState(() {
       _isWorking = true;
       _errorText = null;
@@ -43,7 +106,13 @@ class _UpdateDialogState extends State<UpdateDialog> {
         widget.info,
         onProgress: (p) {
           if (!mounted) return;
-          setState(() => _progress = p);
+          final pct = (p * 100).round();
+          setState(() {
+            _progress = p;
+            if (p < 1.0) {
+              _statusText = 'Đang tải bản cập nhật... $pct%';
+            }
+          });
         },
         onStatus: (s) {
           if (!mounted) return;
@@ -51,20 +120,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
         },
       );
 
+      _downloadedPath = filePath;
       if (!mounted) return;
-      setState(() {
-        _statusText = 'Đang cài đặt bản cập nhật...';
-        _progress = null;
-      });
-
-      final result = await _service.installUpdate(widget.info, filePath);
-      if (!mounted) return;
-      setState(() {
-        _isWorking = false;
-        _finished = true;
-        _shouldExit = result.shouldExitApp;
-        _statusText = result.message;
-      });
+      await _launchInstaller(filePath);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -156,9 +214,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
                   ),
                   child: SingleChildScrollView(
                     child: Text(
-                      info.releaseNotes.isEmpty
-                          ? 'Đã có phiên bản ${info.tagName} với các cải tiến và bản sửa lỗi mới.'
-                          : info.releaseNotes,
+                      _formatCleanNotes(info.releaseNotes),
                       style: theme.textTheme.bodySmall?.copyWith(height: 1.45),
                     ),
                   ),
@@ -234,17 +290,31 @@ class _UpdateDialogState extends State<UpdateDialog> {
             child: Text(_errorText != null ? 'Thử lại' : 'Cập nhật ngay'),
           ),
         ],
-        if (_finished)
+        if (_finished) ...[
+          if (!_shouldExit && _downloadedPath != null && Platform.isAndroid)
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Đóng'),
+            ),
           FilledButton(
             onPressed: () {
               if (_shouldExit) {
                 exit(0);
+              } else if (_downloadedPath != null && Platform.isAndroid) {
+                _launchInstaller(_downloadedPath!);
               } else {
                 Navigator.pop(context);
               }
             },
-            child: Text(_shouldExit ? 'Đóng app để cài đặt' : 'Xong'),
+            child: Text(
+              _shouldExit
+                  ? 'Đóng app để cài đặt'
+                  : (Platform.isAndroid && _downloadedPath != null
+                      ? (_installStarted ? 'Cài đặt lại' : 'Cài đặt ngay')
+                      : 'Xong'),
+            ),
           ),
+        ],
       ],
     );
   }

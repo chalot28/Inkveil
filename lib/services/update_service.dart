@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -442,11 +443,33 @@ class UpdateService {
     }
 
     if (Platform.isAndroid) {
-      return UpdateInstallResult(
-        started: false,
-        shouldExitApp: false,
-        message: 'Đã tải và xác minh SHA-256 tại:\n$filePath\nMở file APK để cập nhật.',
-      );
+      const channel = MethodChannel('inkveil/updater');
+      try {
+        final status = await channel.invokeMethod<String>(
+          'installApk',
+          {'path': filePath},
+        );
+        if (status == 'needs_permission') {
+          return const UpdateInstallResult(
+            started: false,
+            shouldExitApp: false,
+            message:
+                'Hãy bật “Cho phép từ nguồn này” cho Inkveil trong Cài đặt, sau đó quay lại và bấm “Cài đặt ngay”.',
+          );
+        }
+        return const UpdateInstallResult(
+          started: true,
+          shouldExitApp: false,
+          message:
+              'Đã tải xong và xác minh SHA-256. Trình cài đặt Android đang được mở — nếu chưa thấy, hãy bấm “Cài đặt lại”.',
+        );
+      } catch (e) {
+        return UpdateInstallResult(
+          started: false,
+          shouldExitApp: false,
+          message: 'Không thể tự mở trình cài đặt APK: $e',
+        );
+      }
     }
 
     return UpdateInstallResult(
