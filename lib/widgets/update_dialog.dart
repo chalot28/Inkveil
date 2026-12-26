@@ -203,7 +203,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        'v${UpdateService.currentVersion} → ${info.tagName}'
+                        '${info.tagName}'
                         '${info.formattedSize.isNotEmpty ? ' • ${info.formattedSize}' : ''}',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,
@@ -213,46 +213,21 @@ class _UpdateDialogState extends State<UpdateDialog> {
                     ],
                   ),
                 ),
-                IconButton(
-                  tooltip: 'Mở trang GitHub Release',
-                  onPressed: () => _service.openReleasePage(info.htmlUrl),
-                  icon: Icon(
-                    Icons.open_in_new_rounded,
-                    size: 20,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 12),
-
-            // Badges row
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                _InfoChip(
-                  icon: Icons.bolt_rounded,
-                  label: UpdateService.platformEngineLabel,
-                  color: cs.primary,
-                ),
-                if (info.expectedSha256 != null)
-                  const _InfoChip(
-                    icon: Icons.verified_user_rounded,
-                    label: 'SHA-256 đã xác minh',
-                    color: M3ETokens.vaultSafeEmerald,
-                  )
-                else
-                  _InfoChip(
-                    icon: Icons.shield_outlined,
-                    label: 'Chưa có checksum SHA-256',
-                    color: cs.tertiary,
+                if (_stage == UpdateStage.error ||
+                    _stage == UpdateStage.needsPermission)
+                  IconButton(
+                    tooltip: 'Tải trên trình duyệt',
+                    onPressed: () => _service.openReleasePage(info.htmlUrl),
+                    icon: Icon(
+                      Icons.open_in_new_rounded,
+                      size: 20,
+                      color: cs.onSurfaceVariant,
+                    ),
                   ),
               ],
             ),
 
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
 
             // Changelog (Markdown) when not actively downloading/completed
             if (!_isWorking && _stage != UpdateStage.completed)
@@ -472,22 +447,16 @@ class _UpdateDialogState extends State<UpdateDialog> {
                 ],
               )
             else
-              Row(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  TextButton(
-                    onPressed: () async {
-                      await _service.skipVersion(info.version);
-                      if (context.mounted) Navigator.pop(context);
-                    },
-                    child: const Text('Bỏ qua bản này'),
-                  ),
-                  const Spacer(),
-                  TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('Để sau'),
-                  ),
-                  const SizedBox(width: 8),
                   FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(48),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
                     onPressed: _startUpdate,
                     icon: const Icon(Icons.download_rounded, size: 18),
                     label: Text(
@@ -498,47 +467,30 @@ class _UpdateDialogState extends State<UpdateDialog> {
                           : 'Cập nhật ngay',
                     ),
                   ),
+                  const SizedBox(height: 6),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('Để sau'),
+                      ),
+                      TextButton(
+                        onPressed: () async {
+                          await _service.skipVersion(info.version);
+                          if (context.mounted) Navigator.pop(context);
+                        },
+                        style: TextButton.styleFrom(
+                          foregroundColor: cs.onSurfaceVariant,
+                        ),
+                        child: const Text('Bỏ qua'),
+                      ),
+                    ],
+                  ),
                 ],
               ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _InfoChip extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final Color color;
-
-  const _InfoChip({
-    required this.icon,
-    required this.label,
-    required this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 13, color: color),
-          const SizedBox(width: 5),
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: color,
-                  fontWeight: FontWeight.w600,
-                ),
-          ),
-        ],
       ),
     );
   }

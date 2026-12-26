@@ -363,7 +363,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 leading: Icon(Icons.system_update_rounded, color: cs.primary),
                 title: Row(
                   children: [
-                    const Text('Kiểm tra cập nhật'),
+                    const Flexible(
+                      child: Text(
+                        'Kiểm tra cập nhật',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                     if (pending != null) ...[
                       const SizedBox(width: 8),
                       Container(
@@ -383,9 +388,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ],
                 ),
-                subtitle: Text(
-                  'v${UpdateService.currentVersion} • ${UpdateService.platformEngineLabel}',
-                ),
+                subtitle: Text('Phiên bản v${UpdateService.currentVersion}'),
                 trailing: _isCheckingUpdate
                     ? const SizedBox(
                         width: 20,
@@ -405,8 +408,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ),
             secondary: Icon(Icons.autorenew_rounded, color: cs.onSurfaceVariant),
-            title: const Text('Tự động kiểm tra cập nhật'),
-            subtitle: const Text('Kiểm tra nền mỗi 12 giờ khi mở ứng dụng'),
+            title: const Text('Tự động kiểm tra'),
+            subtitle: const Text('Khi mở ứng dụng'),
             value: _autoCheckUpdates,
             onChanged: (value) async {
               setState(() => _autoCheckUpdates = value);
