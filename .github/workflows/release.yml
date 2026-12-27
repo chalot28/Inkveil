@@ -161,12 +161,13 @@ jobs:
           fi
           VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
           APP_VER="${VER#v}"
+          BUILD_NUM="${{ github.run_number }}"
           DART_DEFINES="--dart-define=APP_SIGNING_SECRET=$APP_SIGNING_SECRET --dart-define=APP_VERSION=$APP_VER"
           if [ -n "$SYNC_WORKER_URL" ]; then
             DART_DEFINES="$DART_DEFINES --dart-define=SYNC_WORKER_URL=$SYNC_WORKER_URL"
           fi
-          flutter build apk --release $DART_DEFINES
-          flutter build appbundle --release $DART_DEFINES
+          flutter build apk --release --build-number="$BUILD_NUM" $DART_DEFINES
+          flutter build appbundle --release --build-number="$BUILD_NUM" $DART_DEFINES
 
       - name: Package Android artifacts & verify contents
         run: |
