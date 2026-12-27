@@ -151,7 +151,7 @@ class SyncService {
         final localNote = conflict['local'] as Note;
         final serverNote = conflict['server'] as Note;
 
-        if (localNote.updatedAt.isAfter(serverNote.updatedAt)) {
+        if (localNote.updatedAt.toUtc().isAfter(serverNote.updatedAt.toUtc())) {
           if (!SyncPolicy.isNoteAllowedForCloudSync(localNote)) {
             print('🔒 Skipping local-only Vault conflict #${localNote.id} from cloud upload');
             continue;
@@ -268,7 +268,7 @@ class SyncService {
         final serverDeleted = serverNote.deletedAt;
         
         // Check if timestamp, deleted_at, title, and favorite are identical
-        if (localTime == serverTime &&
+        if (localTime.isAtSameMomentAs(serverTime) &&
             _areDatesEqual(localDeleted, serverDeleted) &&
             localNote.title == serverNote.title &&
             localNote.isFavorite == serverNote.isFavorite) {

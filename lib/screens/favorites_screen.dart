@@ -2,7 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import '../models/note.dart';
+import '../services/encryption_service.dart';
 import '../services/sync_service.dart';
 import '../widgets/rich_text_preview.dart';
 import '../widgets/app_snackbar.dart';
@@ -45,6 +48,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     try {
       // 1. Load local data first
       final localNotes = await _syncService.getFavoriteNotes();
+      if (!mounted) return;
       setState(() {
         _favoriteNotes = localNotes;
         _isLoading = false;
@@ -88,9 +92,9 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   }
 
   void _navigateToEditor({Note? note}) async {
-    if (note?.password != null && note!.password!.isNotEmpty) {
-      final unlocked = await _showUnlockDialog(note.password!);
-      if (!unlocked) return;
+    if (note != null && note.isLocked) {
+      final unlocked = await _showUnlockDialog(note);
+      if (!unlocked || !mounted) return;
     }
 
     final result = await Navigator.push(
@@ -100,12 +104,12 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
       ),
     );
 
-    if (result == true) {
+    if (result == true && mounted) {
       _loadFavoriteNotesAndSync();
     }
   }
 
-  Future<bool> _showUnlockDialog(String correctPassword) async {
+  Future<bool> _showUnlockDialog(Note note) async {
     final passwordController = TextEditingController();
     final result = await showDialog<bool>(
       context: context,
@@ -127,9 +131,13 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             onPressed: () => Navigator.pop(context, false),
             child: const Text('Hủy'),
           ),
-          TextButton(
+          FilledButton(
             onPressed: () {
-              if (passwordController.text == correctPassword) {
+              final input = passwordController.text;
+              final validHash = note.passwordHash != null &&
+                  PasswordHasher.verifyPassword(input, note.passwordHash!);
+              final validLegacy = note.password != null && input == note.password;
+              if (validHash || validLegacy) {
                 Navigator.pop(context, true);
               } else {
                 AppSnackBar.error(context, 'Mật khẩu không đúng');
@@ -192,7 +200,9 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              'Vuốt sang trái ghi chú để thêm vào yêu thích',
+              !kIsWeb && (Platform.isLinux || Platform.isWindows || Platform.isMacOS)
+                  ? 'Nhấn biểu tượng ngôi sao trên ghi chú để thêm vào yêu thích'
+                  : 'Vuốt sang trái ghi chú để thêm vào yêu thích',
               style: TextStyle(color: Colors.grey[500]),
               textAlign: TextAlign.center,
             ),

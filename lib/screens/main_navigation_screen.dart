@@ -72,7 +72,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 7),
+          showCloseIcon: true,
+          duration: const Duration(seconds: 5),
+          persist: false,
           content: Text('Inkveil ${info.tagName} đã sẵn sàng để cập nhật.'),
           action: SnackBarAction(
             label: 'Xem',
@@ -106,7 +108,22 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         const ArchiveScreen(),
         SettingsScreen(
           themeProvider: widget.themeProvider,
-          onOpenPlans: () => _onItemTapped(5),
+          onOpenPlans: () {
+            final isDesktop = MediaQuery.of(context).size.width >= 1024;
+            if (isDesktop) {
+              _onItemTapped(5);
+            } else {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => PlansScreen(
+                    currentPlanId: _planId,
+                    isLoggedIn: _isLoggedIn,
+                  ),
+                ),
+              );
+            }
+          },
         ),
         PlansScreen(
           currentPlanId: _planId,

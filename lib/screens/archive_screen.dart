@@ -810,7 +810,7 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
               ),
               const SizedBox(height: 6),
               Text(
-                'Ghi chú đã xóa sẽ tự động dọn vĩnh viễn sau 15 ngày',
+                'Ghi chú đã xóa sẽ tự động dọn vĩnh viễn sau 30 ngày',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -839,9 +839,9 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final daysInTrash = note.deletedAt != null
-        ? DateTime.now().difference(note.deletedAt!).inDays
+        ? DateTime.now().toUtc().difference(note.deletedAt!.toUtc()).inDays
         : 0;
-    final daysRemaining = 15 - daysInTrash;
+    final daysRemaining = 30 - daysInTrash;
     final isUrgent = daysRemaining < 5;
 
     return Container(

@@ -8,6 +8,7 @@ import '../services/ai_service.dart';
 import '../services/auth_service.dart';
 import '../services/encryption_service.dart';
 import '../services/screen_security_service.dart';
+import '../services/sync_metadata.dart';
 import '../services/sync_service.dart';
 import '../services/update_service.dart';
 import '../services/worker_api_client.dart';
@@ -80,7 +81,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _loadInitialData() async {
     _currentUser = await _authService.getCurrentUser();
     final autoCheck = await _updateService.isAutoCheckEnabled();
-    if (mounted) setState(() => _autoCheckUpdates = autoCheck);
+    final lastSync = await SyncMetadata.getLastSyncTime();
+    if (mounted) {
+      setState(() {
+        _autoCheckUpdates = autoCheck;
+        _lastSyncTime = lastSync;
+      });
+    }
     await _loadAiSettings();
     await _fetchCloudQuota();
     await _fetchAiQuota();

@@ -187,20 +187,7 @@ class TursoService {
   Future<List<Note>> getAllNotesIncludingDeleted() async {
     if (useWorker) {
       final rows = await _workerClient.listNotes(includeDeleted: true);
-      return rows.map((m) {
-        return Note(
-          id: m['id'] is int ? m['id'] as int : int.tryParse(m['id'].toString()),
-          title: (m['title'] ?? '').toString(),
-          content: (m['content'] ?? '').toString(),
-          createdAt: DateTime.tryParse((m['created_at'] ?? '').toString()) ?? DateTime.now(),
-          updatedAt: DateTime.tryParse((m['updated_at'] ?? '').toString()) ?? DateTime.now(),
-          password: m['password']?.toString(),
-          deletedAt: m['deleted_at'] != null
-              ? DateTime.tryParse(m['deleted_at'].toString())
-              : null,
-          isFavorite: m['is_favorite'] == true || m['is_favorite'] == 1,
-        );
-      }).toList();
+      return rows.map((m) => Note.fromJson(m)).toList();
     }
 
     final userId = await _getCurrentUserId();
@@ -298,7 +285,7 @@ class TursoService {
     if (useWorker) {
       return await upsertNote(note);
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final userId = await _getCurrentUserId();
     // Ưu tiên gửi nội dung đã mã hóa
     final contentToSend = note.encryptedContent ?? note.content;
@@ -315,7 +302,7 @@ class TursoService {
     if (useWorker) {
       return await upsertNote(note);
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final userId = await _getCurrentUserId();
     // Ưu tiên gửi nội dung đã mã hóa
     final contentToSend = note.encryptedContent ?? note.content;
@@ -347,9 +334,9 @@ class TursoService {
             'sha256_hash': payloadHash,
             'compression': 'zlib9+xchacha20',
             'password': note.password,
-            'created_at': note.createdAt.toIso8601String(),
-            'updated_at': note.updatedAt.toIso8601String(),
-            'deleted_at': note.deletedAt?.toIso8601String(),
+            'created_at': note.createdAt.toUtc().toIso8601String(),
+            'updated_at': note.updatedAt.toUtc().toIso8601String(),
+            'deleted_at': note.deletedAt?.toUtc().toIso8601String(),
             'is_favorite': note.isFavorite,
           }
         ],
@@ -365,7 +352,7 @@ class TursoService {
     final existing = await getNoteById(note.id!);
     if (existing == null) {
       // Note doesn't exist - create it WITH the specified ID
-      final now = DateTime.now().toIso8601String();
+      final now = DateTime.now().toUtc().toIso8601String();
       final contentToSend = note.encryptedContent ?? note.content;
       
       final response = await _executeQuery(
@@ -458,10 +445,10 @@ class TursoService {
     if (useWorker) {
       final existing = await getNoteById(id);
       if (existing == null) return false;
-      final now = DateTime.now();
+      final now = DateTime.now().toUtc();
       return await upsertNote(existing.copyWith(deletedAt: now, updatedAt: now));
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'UPDATE notes SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id ${userId == null ? 'IS NULL' : '= ?'}',
@@ -476,10 +463,10 @@ class TursoService {
       final existing = await getNoteById(id);
       if (existing == null) return false;
       return await upsertNote(
-        existing.copyWith(deletedAt: null, updatedAt: DateTime.now()),
+        existing.copyWith(clearDeletedAt: true, updatedAt: DateTime.now().toUtc()),
       );
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'UPDATE notes SET deleted_at = NULL, updated_at = ? WHERE id = ? AND user_id ${userId == null ? 'IS NULL' : '= ?'}',
@@ -525,7 +512,7 @@ class TursoService {
     }
     final cutoffDate = DateTime.now().subtract(Duration(days: days)).toIso8601String();
     final userId = await _getCurrentUserId();
-    final response = await _executeQuery(
+    await _executeQuery(
       'DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ? AND user_id ${userId == null ? 'IS NULL' : '= ?'}',
       args: userId == null ? [cutoffDate] : [cutoffDate, userId],
     );
@@ -539,10 +526,10 @@ class TursoService {
       final existing = await getNoteById(id);
       if (existing == null) return false;
       return await upsertNote(
-        existing.copyWith(isFavorite: isFavorite, updatedAt: DateTime.now()),
+        existing.copyWith(isFavorite: isFavorite, updatedAt: DateTime.now().toUtc()),
       );
     }
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final userId = await _getCurrentUserId();
     final response = await _executeQuery(
       'UPDATE notes SET is_favorite = ?, updated_at = ? WHERE id = ? AND user_id ${userId == null ? 'IS NULL' : '= ?'}',

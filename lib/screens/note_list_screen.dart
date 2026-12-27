@@ -250,9 +250,12 @@ class _NoteListScreenState extends State<NoteListScreen> {
       if (!unlocked) return;
     }
 
+    if (_isFabOpen) {
+      setState(() => _isFabOpen = false);
+    }
     Note? initialNote = note;
     if (initialNote == null && (template != null || isVault)) {
-      final now = DateTime.now();
+      final now = DateTime.now().toUtc();
       initialNote = Note(
         title: template?.defaultTitle ?? '',
         content: template != null
@@ -268,7 +271,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
     if (!mounted) return;
     final isDesktop = MediaQuery.of(context).size.width >= 1024;
     if (isDesktop) {
-      final now = DateTime.now();
+      final now = DateTime.now().toUtc();
       final desktopNote = initialNote ??
           Note(
             title: '',
@@ -767,29 +770,6 @@ class _NoteListScreenState extends State<NoteListScreen> {
             itemBuilder: (context, index) =>
                 _buildNoteCard(visibleNotes[index], colorScheme, index),
           ),
-          if (_isSyncing)
-            Positioned(
-              top: 12,
-              left: 0,
-              right: 0,
-              child: Center(
-                child: Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: colorScheme.primaryContainer,
-                    shape: BoxShape.circle,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.08),
-                        blurRadius: 12,
-                        offset: const Offset(0, 4),
-                      ),
-                    ],
-                  ),
-                  child: const M3ELoadingIndicator(size: 26),
-                ),
-              ),
-            ),
         ],
       ),
     );
@@ -897,7 +877,10 @@ class _NoteListScreenState extends State<NoteListScreen> {
                             ),
                             title: Text(
                               'Chuyển vào thùng rác',
-                              style: TextStyle(color: colorScheme.error),
+                              style: TextStyle(
+                                color: colorScheme.error,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
                         ),
@@ -1015,7 +998,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
                 MaterialPageRoute(builder: (_) => const SketchCanvasScreen()),
               );
               if (result != null && mounted) {
-                final now = DateTime.now();
+                final now = DateTime.now().toUtc();
                 final hasText = result.recognizedText != null && result.recognizedText!.isNotEmpty;
                 _navigateToEditor(
                   note: Note(

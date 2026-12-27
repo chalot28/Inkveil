@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:sqflite/sqflite.dart';
@@ -498,12 +499,16 @@ class LocalDatabaseService {
       'title': note.title,
       'content': note.content,
       'encrypted_content': note.encryptedContent,
-      'created_at': note.createdAt.toIso8601String(),
-      'updated_at': note.updatedAt.toIso8601String(),
+      'created_at': note.createdAt.toUtc().toIso8601String(),
+      'updated_at': note.updatedAt.toUtc().toIso8601String(),
       'is_synced': isSynced ? 1 : 0,
       'password': note.password,
-      'deleted_at': note.deletedAt?.toIso8601String(),
+      'password_hash': note.passwordHash,
+      'deleted_at': note.deletedAt?.toUtc().toIso8601String(),
       'is_favorite': note.isFavorite ? 1 : 0,
+      'is_pinned': note.isPinned ? 1 : 0,
+      'is_vault': note.isVault ? 1 : 0,
+      'tags': jsonEncode(note.tags),
       'user_id': note.userId ?? userId,
     };
 
@@ -585,10 +590,12 @@ class LocalDatabaseService {
   /// Soft delete a note (move to trash)
   Future<void> softDeleteNote(int id) async {
     final db = await database;
+    final nowUtc = DateTime.now().toUtc().toIso8601String();
     await db.update(
       'notes',
       {
-        'deleted_at': DateTime.now().toIso8601String(),
+        'deleted_at': nowUtc,
+        'updated_at': nowUtc,
         'is_synced': 0, // Mark as unsynced to sync the deletion
       },
       where: 'id = ?',
@@ -599,10 +606,12 @@ class LocalDatabaseService {
   /// Restore a note from trash
   Future<void> restoreNote(int id) async {
     final db = await database;
+    final nowUtc = DateTime.now().toUtc().toIso8601String();
     await db.update(
       'notes',
       {
         'deleted_at': null,
+        'updated_at': nowUtc,
         'is_synced': 0, // Mark as unsynced to sync the restoration
       },
       where: 'id = ?',
@@ -635,7 +644,7 @@ class LocalDatabaseService {
   Future<List<Note>> getDeletedNotesOlderThan(int days) async {
     final db = await database;
     final userId = await _getCurrentUserId();
-    final cutoffDate = DateTime.now().subtract(Duration(days: days));
+    final cutoffDate = DateTime.now().toUtc().subtract(Duration(days: days));
     
     final List<Map<String, dynamic>> maps = await db.query(
       'notes',
@@ -688,9 +697,7 @@ class LocalDatabaseService {
   /// Toggle favorite status of a note
   Future<void> toggleFavorite(int id, bool isFavorite) async {
     final db = await database;
-    final now = DateTime.now().toIso8601String();
-    
-    print('💾 Local DB: Updating note #$id - is_favorite=$isFavorite, updated_at=$now');
+    final now = DateTime.now().toUtc().toIso8601String();
     
     final updateCount = await db.update(
       'notes',

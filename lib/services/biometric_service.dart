@@ -1,3 +1,5 @@
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:flutter/services.dart';
 
@@ -14,6 +16,9 @@ class BiometricService {
 
   /// Check if biometric authentication is available on this device
   Future<bool> canAuthenticate() async {
+    if (!kIsWeb && Platform.isLinux) {
+      return false;
+    }
     try {
       final canCheck = await _auth.canCheckBiometrics;
       final isSupported = await _auth.isDeviceSupported();
@@ -57,6 +62,9 @@ class BiometricService {
 
   /// Get list of available biometric types
   Future<List<BiometricType>> getAvailableBiometrics() async {
+    if (!kIsWeb && Platform.isLinux) {
+      return [];
+    }
     try {
       return await _auth.getAvailableBiometrics();
     } catch (e) {

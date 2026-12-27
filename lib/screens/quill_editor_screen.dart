@@ -86,10 +86,13 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   bool _isCompanionOpen = false;
   bool _isAiProcessing = false;
   bool _hasSavedOnce = false;
+  bool _didMutateNote = false;
   bool _exitSyncTriggered = false;
   bool _isExiting = false;
   Note? _pendingExitSnapshot;
   int? _noteId;
+  String? _lastSavedRevisionTitle;
+  String? _lastSavedRevisionContent;
   int _saveGeneration = 0;
   Timer? _autoSaveTimer;
   StreamSubscription? _docChangesSub;
@@ -128,6 +131,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   void initState() {
     super.initState();
     _noteId = widget.note?.id;
+    _lastSavedRevisionTitle = widget.note?.title;
+    _lastSavedRevisionContent = widget.note?.content;
     _titleController = TextEditingController(text: widget.note?.title ?? '');
     _password = widget.note?.password;
     _passwordHash = widget.note?.passwordHash;
@@ -310,7 +315,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
           draftTitle: _titleController.text,
           draftContent: _quillController.document.toPlainText(),
           existingNotes: _allNotes,
-          excludeNoteId: widget.note?.id,
+          excludeNoteId: _noteId ?? widget.note?.id,
         );
         if (matches.length != _duplicates.length) {
           setState(() => _duplicates = matches);
@@ -344,12 +349,12 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       return null;
     }
     final jsonContent = jsonEncode(_quillController.document.toDelta().toJson());
-    final now = DateTime.now();
+    final now = DateTime.now().toUtc();
     return Note(
       id: _noteId,
       title: title.isEmpty ? 'Không có tiêu đề' : title,
       content: jsonContent,
-      createdAt: widget.note?.createdAt ?? now,
+      createdAt: (widget.note?.createdAt ?? now).toUtc(),
       updatedAt: now,
       password: _password,
       passwordHash: _passwordHash,
@@ -390,7 +395,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       if (result.success && result.id != null) {
         _noteId = result.id;
         _hasSavedOnce = true;
+        _didMutateNote = true;
         _hasChanges = false;
+        _lastSavedRevisionTitle = snapshot.title;
+        _lastSavedRevisionContent = snapshot.content;
         _smartSync.markSynced(
           title: snapshot.title,
           content: snapshot.content,
@@ -741,13 +749,16 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _isSaving = true;
     _notifySaveStatus();
     try {
-      if (isManual && _isEditing && widget.note != null) {
+      if (isManual &&
+          _isEditing &&
+          _noteId != null &&
+          _lastSavedRevisionContent != null) {
         await _localDb.saveNoteRevision(NoteRevision(
           noteId: _noteId!,
-          title: widget.note!.title,
-          content: widget.note!.content,
+          title: _lastSavedRevisionTitle ?? noteToSave.title,
+          content: _lastSavedRevisionContent!,
           label: 'Trước khi lưu',
-          savedAt: DateTime.now(),
+          savedAt: DateTime.now().toUtc(),
         ));
       }
 
@@ -760,6 +771,9 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
       if (result.success && result.id != null) {
         _noteId = result.id;
+        _didMutateNote = true;
+        _lastSavedRevisionTitle = noteToSave.title;
+        _lastSavedRevisionContent = noteToSave.content;
       }
 
       if (isManual && result.isSynced) {
@@ -825,11 +839,11 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   }
 
   Future<void> _openTimeMachine() async {
-    if (!_isEditing || widget.note?.id == null) {
+    if (!_isEditing || _noteId == null) {
       AppSnackBar.info(context, 'Hãy lưu ghi chú ít nhất 1 lần để có lịch sử phiên bản');
       return;
     }
-    final revisions = await _localDb.getNoteRevisions(widget.note!.id!);
+    final revisions = await _localDb.getNoteRevisions(_noteId!);
     if (!mounted) return;
     showModalBottomSheet(
       context: context,
@@ -838,21 +852,44 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         revisions: revisions,
         currentPlainText: _quillController.document.toPlainText(),
         onRestore: (rev) {
+          final oldController = _quillController;
+          _docChangesSub?.cancel();
+          oldController.removeListener(_onSelectionChanged);
+
+          Document doc;
+          try {
+            final decoded = jsonDecode(rev.content);
+            doc = decoded is List ? Document.fromJson(decoded) : (Document()..insert(0, rev.content));
+          } catch (_) {
+            doc = Document()..insert(0, rev.content);
+          }
+
+          final newController = QuillController(
+            document: doc,
+            selection: const TextSelection.collapsed(offset: 0),
+          );
+          _documentMayHaveTables = rev.content.contains('"table"');
+
           setState(() {
             _titleController.text = rev.title;
-            Document doc;
-            try {
-              final decoded = jsonDecode(rev.content);
-              doc = decoded is List ? Document.fromJson(decoded) : (Document()..insert(0, rev.content));
-            } catch (_) {
-              doc = Document()..insert(0, rev.content);
-            }
-            _quillController = QuillController(
-              document: doc,
-              selection: const TextSelection.collapsed(offset: 0),
-            );
+            _quillController = newController;
             _hasChanges = true;
           });
+          oldController.dispose();
+
+          _docChangesSub = _quillController.document.changes.listen((event) {
+            if (!_documentMayHaveTables) {
+              for (final op in event.change.toList()) {
+                if (op.data is Map && (op.data as Map).containsKey('table')) {
+                  _documentMayHaveTables = true;
+                  break;
+                }
+              }
+            }
+            _onTextChanged();
+          });
+          _quillController.addListener(_onSelectionChanged);
+          _markDirty();
           AppSnackBar.success(context, 'Đã khôi phục phiên bản "${rev.label}"');
         },
       ),
@@ -939,7 +976,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   }
 
   void _showWikiLinkPicker() {
-    final candidates = _allNotes.where((n) => n.id != widget.note?.id && !n.isVault).toList();
+    final candidates = _allNotes.where((n) => n.id != (_noteId ?? widget.note?.id) && !n.isVault).toList();
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
@@ -1092,7 +1129,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         _isExiting = true;
         await _flushAndSaveOnExit();
         if (context.mounted) {
-          Navigator.of(context).pop(result);
+          Navigator.of(context).pop(result ?? _didMutateNote);
         }
       },
       child: Scaffold(
