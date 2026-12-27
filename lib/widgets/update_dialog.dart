@@ -168,33 +168,6 @@ class _UpdateDialogState extends State<UpdateDialog> {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    TweenAnimationBuilder<double>(
-                      tween: Tween(begin: 0.75, end: 1.0),
-                      duration: M3ETokens.springDuration,
-                      curve: M3ETokens.springCurve,
-                      builder: (_, scale, child) =>
-                          Transform.scale(scale: scale, child: child),
-                      child: Container(
-                        width: 54,
-                        height: 54,
-                        decoration: BoxDecoration(
-                          color: _stage == UpdateStage.completed
-                              ? M3ETokens.vaultSafeEmerald.withValues(alpha: 0.16)
-                              : cs.primaryContainer,
-                          borderRadius: BorderRadius.circular(18),
-                        ),
-                        child: Icon(
-                          _stage == UpdateStage.completed
-                              ? Icons.check_rounded
-                              : Icons.system_update_rounded,
-                          size: 27,
-                          color: _stage == UpdateStage.completed
-                              ? M3ETokens.vaultSafeEmerald
-                              : cs.onPrimaryContainer,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 16),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
