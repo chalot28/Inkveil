@@ -74,8 +74,16 @@ void main() {
     });
 
     tearDownAll(() async {
-      if (tempDir.existsSync()) {
-        await tempDir.delete(recursive: true);
+      try {
+        final db = await dbService.database;
+        await db.close();
+      } catch (_) {}
+      try {
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      } catch (_) {
+        // Windows may briefly retain a lock on the SQLite temp directory.
       }
     });
 
