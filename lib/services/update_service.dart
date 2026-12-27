@@ -200,12 +200,19 @@ class UpdateService {
     if (!kIsWeb) {
       try {
         final info = await PackageInfo.fromPlatform();
-        // Prefer CI-injected APP_VERSION (e.g. 1.4.1.5 from git tag) over pubspec's
-        // 3-part semver (e.g. 1.4.1) so the installed app matches its GitHub Release tag.
-        if (_envVersion.isEmpty && info.version.trim().isNotEmpty) {
-          _resolvedVersion = info.version.trim();
-        }
         _resolvedBuildNumber = info.buildNumber.trim();
+        // Prefer CI-injected APP_VERSION (e.g. 1.4.1.7 from git tag).
+        // For local builds without APP_VERSION, combine 3-part semver + buildNumber
+        // (e.g. 1.4.1 + 7 -> 1.4.1.7) so it matches the repo's 4-part release tags.
+        if (_envVersion.isEmpty && info.version.trim().isNotEmpty) {
+          final baseVer = info.version.trim();
+          final parts = baseVer.split('.');
+          if (parts.length == 3 && _resolvedBuildNumber.isNotEmpty) {
+            _resolvedVersion = '$baseVer.$_resolvedBuildNumber';
+          } else {
+            _resolvedVersion = baseVer;
+          }
+        }
       } catch (_) {
         // Keep compile-time fallback in tests or unsupported environments.
       }
