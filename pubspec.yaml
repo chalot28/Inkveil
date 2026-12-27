@@ -2,7 +2,7 @@ name: note
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 1.4.1+8
+version: 1.4.2+0
 
 environment:
   sdk: ^3.10.1
@@ -45,6 +45,9 @@ dependencies:
   url_launcher: ^6.3.3
   ota_update: ^7.1.0
   auto_updater: ^1.0.0
+  file_selector: ^1.0.3
+  pdfrx: ^1.1.33
+  xml: ^6.6.1
 
 dev_dependencies:
   flutter_test:

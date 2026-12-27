@@ -1,9 +1,13 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
+import '../models/imported_document.dart';
 import '../models/note.dart';
+import '../models/research_space.dart';
 import 'ai_agent_tools.dart';
 import 'ai_context_filter.dart';
+import 'embedding_service.dart';
 import 'export_service.dart';
 import 'local_database_service.dart';
 import 'rag_index_service.dart';
@@ -124,12 +128,18 @@ class AiService {
 
   // === Chat Session Management ===
 
-  Future<int> createSession(String title) async {
-    return await _dbService.createChatSession(title);
+  Future<int> createSession(String title, {int? spaceId}) async {
+    return await _dbService.createChatSession(title, spaceId: spaceId);
   }
 
-  Future<List<Map<String, dynamic>>> getSessions() async {
-    return await _dbService.getChatSessions();
+  Future<List<Map<String, dynamic>>> getSessions({
+    int? spaceId,
+    bool filterBySpace = false,
+  }) async {
+    return await _dbService.getChatSessions(
+      spaceId: spaceId,
+      filterBySpace: filterBySpace,
+    );
   }
 
   Future<void> deleteChatSession(int sessionId) async {
@@ -203,6 +213,187 @@ class AiService {
     }
   }
 
+  /// Incrementally syncs Gemini embeddings for changed non-vault note chunks
+  /// and imported document chunks. Strictly skips Vault/locked notes.
+  Future<Map<String, ChunkEmbeddingRecord>> _syncAndLoadEmbeddings({
+    required List<Note> allNotes,
+    required List<ImportedDocument> docs,
+    required List<DocumentChunk> docChunks,
+    required String? apiKey,
+    int maxNewPerCall = 64,
+  }) async {
+    final cached = await _dbService.getChunkEmbeddings();
+    if (apiKey == null || apiKey.trim().isEmpty) {
+      return cached;
+    }
+
+    final indexer = RagIndexService();
+    final descriptors = <IndexableChunkDescriptor>[
+      ...indexer.extractIndexableNoteChunks(allNotes),
+    ];
+
+    final readyDocById = <int, ImportedDocument>{
+      for (final d in docs)
+        if (d.id != null && d.status == 'ready') d.id!: d,
+    };
+    for (final c in docChunks) {
+      final doc = readyDocById[c.docId];
+      if (doc == null) continue;
+      final composite = '${doc.title} (${c.pageOrSheet})\n${c.content}'.trim();
+      descriptors.add(
+        IndexableChunkDescriptor(
+          sourceType: 'doc',
+          sourceId: c.docId,
+          chunkIndex: c.chunkIndex,
+          contentHash: EmbeddingService.computeContentHash(composite),
+          text: composite,
+        ),
+      );
+    }
+
+    final missing = <IndexableChunkDescriptor>[];
+    for (final desc in descriptors) {
+      final existing = cached[desc.key];
+      if (existing == null || existing.contentHash != desc.contentHash) {
+        missing.add(desc);
+        if (missing.length >= maxNewPerCall) break;
+      }
+    }
+
+    if (missing.isEmpty) return cached;
+
+    final vectors = await EmbeddingService().embedBatch(
+      missing.map((m) => m.text).toList(),
+      apiKey: apiKey,
+    );
+    if (vectors == null || vectors.length != missing.length) {
+      return cached;
+    }
+
+    final now = DateTime.now();
+    final newRecords = <ChunkEmbeddingRecord>[];
+    for (var i = 0; i < missing.length; i++) {
+      final m = missing[i];
+      final rec = ChunkEmbeddingRecord(
+        sourceType: m.sourceType,
+        sourceId: m.sourceId,
+        chunkIndex: m.chunkIndex,
+        contentHash: m.contentHash,
+        vector: vectors[i],
+        model: EmbeddingService.defaultModel,
+        updatedAt: now,
+      );
+      newRecords.add(rec);
+      cached[rec.key] = rec;
+    }
+
+    await _dbService.upsertChunkEmbeddings(newRecords);
+    return cached;
+  }
+
+  /// Hybrid semantic + BM25 search across non-vault Notes & Imported Documents.
+  /// Automatically falls back to instant local BM25 when offline or without API key.
+  Future<({
+    List<UnifiedRagHit> hits,
+    int indexedNotes,
+    int indexedChunks,
+    int indexedDocs,
+    String mode,
+  })> ragSearchHybrid(
+    String query, {
+    int limit = 6,
+    bool enableRemoteEmbedding = true,
+  }) async {
+    final allNotes = await _dbService.getAllNotes();
+    final docs = await _dbService.getAllImportedDocuments();
+    final docChunks = await _dbService.getAllDocumentChunks();
+    final indexer = RagIndexService();
+
+    Float32List? queryEmbedding;
+    Map<String, ChunkEmbeddingRecord> cachedEmbeddings = const {};
+
+    if (enableRemoteEmbedding && query.trim().isNotEmpty) {
+      final apiKey = await getApiKey();
+      if (apiKey != null && apiKey.isNotEmpty) {
+        cachedEmbeddings = await _syncAndLoadEmbeddings(
+          allNotes: allNotes,
+          docs: docs,
+          docChunks: docChunks,
+          apiKey: apiKey,
+        );
+        if (cachedEmbeddings.isNotEmpty) {
+          queryEmbedding = await EmbeddingService().embedQuery(
+            query,
+            apiKey: apiKey,
+          );
+        }
+      }
+    }
+
+    final hits = await indexer.hybridSearch(
+      rawNotes: allNotes,
+      query: query,
+      documents: docs,
+      documentChunks: docChunks,
+      queryEmbedding: queryEmbedding,
+      cachedEmbeddings: cachedEmbeddings,
+      limit: limit,
+    );
+
+    final usedHybrid = hits.any((h) => h.retrievalMode == 'hybrid');
+    return (
+      hits: hits,
+      indexedNotes: indexer.indexedNoteCount,
+      indexedChunks: indexer.indexedChunkCount + docChunks.length,
+      indexedDocs: docs.where((d) => d.status == 'ready').length,
+      mode: usedHybrid ? 'hybrid' : 'bm25',
+    );
+  }
+
+  /// Grounded Q&A across both Notes and Imported Documents (NotebookLM-style citations).
+  Future<({
+    String answer,
+    List<UnifiedRagHit> hits,
+    int indexedNotes,
+    int indexedChunks,
+    int indexedDocs,
+    String mode,
+  })> ragQueryUnified(String query, {int limit = 6}) async {
+    final retrieved = await ragSearchHybrid(query, limit: limit);
+    final top = retrieved.hits;
+
+    if (top.isEmpty) {
+      return (
+        answer:
+            'Không tìm thấy ghi chú hoặc tài liệu phù hợp (các ghi chú Vault/Khóa luôn được ẩn khỏi AI).',
+        hits: const <UnifiedRagHit>[],
+        indexedNotes: retrieved.indexedNotes,
+        indexedChunks: retrieved.indexedChunks,
+        indexedDocs: retrieved.indexedDocs,
+        mode: retrieved.mode,
+      );
+    }
+
+    final contextBlock = top
+        .map((h) => '### [${h.citationLabel}]\n${h.bestChunk}')
+        .join('\n\n');
+    final prompt =
+        'Dựa CHỈ vào các đoạn nguồn (ghi chú & tài liệu) dưới đây để trả lời ngắn gọn, chính xác câu hỏi của người dùng. '
+        'Nếu nguồn không đề cập đủ thông tin, hãy nói rõ. '
+        'Bắt buộc trích dẫn nguồn ngay sau ý liên quan theo dạng [Tên nguồn · Trang/Sheet].\n\n'
+        'Nguồn trích xuất:\n$contextBlock\n\nCâu hỏi: $query';
+
+    final answer = await sendMessage(prompt, mode: AiMode.chat);
+    return (
+      answer: answer,
+      hits: top,
+      indexedNotes: retrieved.indexedNotes,
+      indexedChunks: retrieved.indexedChunks,
+      indexedDocs: retrieved.indexedDocs,
+      mode: retrieved.mode,
+    );
+  }
+
   /// Contextual RAG Q&A returning synthesized answer + ranked citations & snippets.
   Future<({
     String answer,
@@ -210,33 +401,29 @@ class AiService {
     int indexedNotes,
     int indexedChunks,
   })> ragQueryDetailed(String query, {int limit = 5}) async {
-    final local = await ragSearchLocal(query, limit: limit);
-    final top = local.hits;
+    final unified = await ragQueryUnified(query, limit: limit);
+    final noteHits = unified.hits
+        .where((h) => h.note != null)
+        .map(
+          (h) => RagSearchHit(
+            note: h.note!,
+            score: h.score,
+            normalizedScore: h.normalizedScore,
+            bestChunk: h.bestChunk,
+            snippet: h.snippet,
+            matchedTerms: const [],
+            charOffset: h.charOffset,
+            semanticScore: h.semanticScore,
+            retrievalMode: h.retrievalMode,
+          ),
+        )
+        .toList();
 
-    if (top.isEmpty) {
-      return (
-        answer:
-            'Không tìm thấy ghi chú phù hợp (các ghi chú Vault/Khóa luôn được ẩn khỏi AI).',
-        hits: const <RagSearchHit>[],
-        indexedNotes: local.indexedNotes,
-        indexedChunks: local.indexedChunks,
-      );
-    }
-
-    final contextBlock = top
-        .map((h) => '### [${h.note.title}]\n${h.bestChunk}')
-        .join('\n\n');
-    final prompt =
-        'Dựa CHỈ vào các đoạn ghi chú nguồn dưới đây để trả lời ngắn gọn, rõ ràng câu hỏi của người dùng. '
-        'Nếu thông tin không đủ, hãy nói rõ. Cuối câu trả lời ghi tên ghi chú nguồn đã trích dẫn.\n\n'
-        'Nguồn ghi chú:\n$contextBlock\n\nCâu hỏi: $query';
-
-    final answer = await sendMessage(prompt, mode: AiMode.chat);
     return (
-      answer: answer,
-      hits: top,
-      indexedNotes: local.indexedNotes,
-      indexedChunks: local.indexedChunks,
+      answer: unified.answer,
+      hits: noteHits,
+      indexedNotes: unified.indexedNotes,
+      indexedChunks: unified.indexedChunks,
     );
   }
 
@@ -451,19 +638,52 @@ class AiService {
     return aiResponse;
   }
 
-  /// Agentic Harness powered by Groq Tool Calling.
-  /// Automatically decides when to search/read/create notes or calculate math
-  /// without requiring the user to pick manual AI modes.
-  Future<({String answer, List<Note> citations, List<String> actions})> sendAgentMessage(
+  /// Agentic Harness powered by Tool Calling (notes + local documents).
+  /// Instead of spoon-feeding fixed chunks, the agent autonomously calls
+  /// `list_documents`, `search_documents`, `read_document_section`, and note tools.
+  Future<({
+    String answer,
+    List<Note> citations,
+    List<String> docCitations,
+    List<CitedDocumentChunk> citedChunks,
+    List<String> actions,
+  })> sendAgentMessage(
     String userMessage, {
     int? sessionId,
+    int? spaceId,
     String? displayMessage,
     List<Map<String, String>> recentHistory = const [],
+    Set<int>? selectedDocIds,
     bool Function()? shouldCancel,
   }) async {
     final apiKey = await getGroqApiKey();
     final worker = WorkerApiClient();
     final hasServerAuth = worker.isConfigured && ((await worker.getToken())?.isNotEmpty ?? false);
+
+    // Load scoped imported documents for agentic research
+    final allDocs = await _dbService.getAllImportedDocuments();
+    final scopedDocs = selectedDocIds == null
+        ? allDocs.where((d) => d.status == 'ready').toList()
+        : allDocs
+            .where((d) => d.id != null && d.status == 'ready' && selectedDocIds.contains(d.id))
+            .toList();
+    final scopedDocIdSet = scopedDocs.map((d) => d.id!).toSet();
+    final allDocChunks = scopedDocIdSet.isEmpty
+        ? const <DocumentChunk>[]
+        : (await _dbService.getAllDocumentChunks())
+            .where((c) => scopedDocIdSet.contains(c.docId))
+            .toList();
+
+    // Load Research Space Notebook (facts + lessons) & sibling threads when inside a Space
+    final spaceMemories = spaceId != null
+        ? await _dbService.getSpaceMemories(spaceId)
+        : <SpaceMemoryEntry>[];
+    final siblingMessages = spaceId != null
+        ? await _dbService.getSiblingThreadMessages(
+            spaceId: spaceId,
+            excludeSessionId: sessionId,
+          )
+        : const <Map<String, dynamic>>[];
 
     // If user is signed in without a BYOK key, route Agent chat through Go server
     if ((apiKey == null || apiKey.isEmpty) && hasServerAuth) {
@@ -480,13 +700,113 @@ class AiService {
           .where((m) => (m['message'] ?? '').isNotEmpty)
           .map((m) => '${m['role'] == 'model' ? 'Trợ lý' : 'Người dùng'}: ${m['message']}')
           .join('\n');
+
+      // On server-go proxy (non-tool-calling), auto-retrieve top chunks from scoped docs
+      final docCitations = <String>[];
+      final citedChunksMap = <String, CitedDocumentChunk>{};
+      final actions = <String>[];
+      final docById = <int, ImportedDocument>{
+        for (final d in scopedDocs)
+          if (d.id != null) d.id!: d,
+      };
+      final chunkLookup = <String, DocumentChunk>{
+        for (final c in allDocChunks) '${c.docId}:${c.chunkIndex}': c,
+      };
+      var enrichedUserMsg = userMessage;
+      final contextSections = <String>[];
+
+      // 1. Cross-thread Space Notebook (facts + lessons/mistakes)
+      if (spaceId != null && spaceMemories.isNotEmpty) {
+        final memHits = AiAgentTools.executeSearchSpaceMemory(
+          query: displayMessage ?? userMessage,
+          memories: spaceMemories,
+          limit: 6,
+        );
+        final lessons = spaceMemories.where((m) => m.category == 'lesson').take(3).toList();
+        final memList = (memHits['memories'] as List?) ?? const [];
+        if (memList.isNotEmpty || lessons.isNotEmpty) {
+          final lines = <String>[];
+          for (final l in lessons) {
+            lines.add('- [Kinh nghiệm] ${l.topic}: ${l.content}');
+          }
+          for (final m in memList) {
+            final map = m as Map<String, dynamic>;
+            lines.add('- [${map['category']}] ${map['topic']}: ${map['content']}');
+          }
+          contextSections.add('Sổ tay Kinh nghiệm & Sự thật của Không gian:\n${lines.toSet().join('\n')}');
+          actions.add('Tra Sổ tay Không gian (${lines.toSet().length} mục)');
+        }
+      }
+
+      // 2. Sibling chat threads inside the same Space
+      if (spaceId != null && siblingMessages.isNotEmpty) {
+        final threadHits = AiAgentTools.executeSearchSpaceThreads(
+          query: displayMessage ?? userMessage,
+          siblingMessages: siblingMessages,
+          limit: 5,
+        );
+        final tResults = (threadHits['results'] as List?) ?? const [];
+        if (tResults.isNotEmpty) {
+          final lines = tResults.map((r) {
+            final map = r as Map<String, dynamic>;
+            return '- [Thread: ${map['session_title']}] (${map['role']}): ${map['snippet']}';
+          }).join('\n');
+          contextSections.add('Thông tin liên quan từ các đoạn chat con khác cùng Không gian:\n$lines');
+          actions.add('Rà các chat con (${tResults.length} đoạn)');
+        }
+      }
+
+      // 3. Scoped local documents
+      if (scopedDocs.isNotEmpty && allDocChunks.isNotEmpty) {
+        final searchOut = AiAgentTools.executeSearchDocuments(
+          query: displayMessage ?? userMessage,
+          documents: scopedDocs,
+          allChunks: allDocChunks,
+          limit: 8,
+        );
+        final results = (searchOut['results'] as List?) ?? const [];
+        if (results.isNotEmpty) {
+          actions.add('Tìm trong ${scopedDocs.length} tài liệu (${results.length} đoạn)');
+          final block = results.map((r) {
+            final map = r as Map<String, dynamic>;
+            final cite = (map['citation'] ?? '').toString();
+            if (cite.isNotEmpty && !docCitations.contains(cite)) {
+              docCitations.add(cite);
+            }
+            final docId = (map['doc_id'] as num?)?.toInt();
+            final chunkIdx = (map['chunk_index'] as num?)?.toInt() ?? 0;
+            final docObj = docId != null ? docById[docId] : null;
+            final rawChunk = docId != null ? chunkLookup['$docId:$chunkIdx'] : null;
+            if (docObj != null && rawChunk != null) {
+              final cited = CitedDocumentChunk(
+                docId: docObj.id!,
+                title: docObj.title,
+                filePath: docObj.filePath,
+                fileType: docObj.fileType,
+                pageOrSheet: rawChunk.pageOrSheet,
+                chunkIndex: rawChunk.chunkIndex,
+                exactExcerpt: rawChunk.content,
+              );
+              citedChunksMap[cited.uniqueKey] = cited;
+            }
+            return '### [$cite]\n${rawChunk?.content ?? map['snippet']}';
+          }).join('\n\n');
+          contextSections.add('Nguồn trích xuất từ tài liệu đang chọn:\n$block');
+        }
+      }
+
+      if (contextSections.isNotEmpty) {
+        enrichedUserMsg = '${contextSections.join('\n\n')}\n\nCâu hỏi: $userMessage';
+      }
+
       final fullPrompt = historyText.isNotEmpty
-          ? 'Lịch sử hội thoại gần đây:\n$historyText\n\nCâu hỏi mới: $userMessage'
-          : userMessage;
+          ? 'Lịch sử hội thoại gần đây:\n$historyText\n\n$enrichedUserMsg'
+          : enrichedUserMsg;
       final res = await worker.sendAiChat(
         prompt: fullPrompt,
         systemPrompt:
             'Bạn là trợ lý AI thông minh tích hợp trong ứng dụng ghi chú bảo mật Inkveil. '
+            'Nếu có nguồn tài liệu trích xuất, hãy ưu tiên dựa vào đó và ghi rõ trích dẫn [Tên file · Trang/Sheet]. '
             'Trả lời ngắn gọn, tự nhiên, chính xác bằng ngôn ngữ người dùng sử dụng.',
         modelTier: 'fast',
         maxTokens: 1024,
@@ -497,7 +817,13 @@ class AiService {
       if (saveHistory) {
         await _dbService.addChatMessage('model', answer, modelName, sessionId: sessionId);
       }
-      return (answer: answer, citations: const <Note>[], actions: const <String>[]);
+      return (
+        answer: answer,
+        citations: const <Note>[],
+        docCitations: docCitations,
+        citedChunks: citedChunksMap.values.toList(),
+        actions: actions,
+      );
     }
 
     if (apiKey == null || apiKey.isEmpty) {
@@ -514,9 +840,23 @@ class AiService {
       );
     }
 
-    const systemPrompt = 'Bạn là trợ lý AI thông minh tích hợp trong ứng dụng ghi chú bảo mật Inkveil. '
-        'Bạn tự động hiểu ý định người dùng (trò chuyện, tóm tắt, giải bài, dịch thuật, tìm ghi chú, tạo ghi chú, tính toán) '
-        'và chủ động gọi công cụ (tools) khi cần dữ liệu ghi chú hoặc cần lưu ghi chú mới. '
+    final docHint = scopedDocs.isEmpty
+        ? ''
+        : ' Người dùng hiện đang chọn ${scopedDocs.length} tài liệu nguồn (${scopedDocs.map((d) => d.title).take(5).join(', ')}). '
+            'Khi câu hỏi liên quan đến tài liệu, hãy chủ động gọi list_documents, search_documents (thử nhiều từ khóa khác nhau nếu lần đầu chưa khớp) và read_document_section để đọc sâu rồi trích dẫn rõ [Tên file · Trang/Sheet].';
+
+    final spaceHint = spaceId == null
+        ? ''
+        : ' Bạn đang làm việc trong một Không gian nghiên cứu xuyên suốt có Sổ tay Kinh nghiệm (${spaceMemories.length} mục) và các đoạn chat con liên thông. '
+            'QUY TRÌNH NGHIÊN CỨU BẮT BUỘC: '
+            '(1) Tra search_space_memory để kiểm tra sự thật đã chốt và kinh nghiệm/lỗi từng gặp. '
+            '(2) Nếu tài liệu thiếu thông tin, BẮT BUỘC gọi search_space_threads để rà các đoạn chat con khác xem người dùng từng nhắc tới chưa (VD: ai phụ trách dự án nào) trước khi nói "chưa có thông tin". '
+            '(3) Khi người dùng cung cấp sự thật mới, chốt quyết định, hoặc bạn rút ra bài học/lỗi cần tránh khi tìm kiếm, hãy tự gọi record_space_memory để ghi vào Sổ tay cho các đoạn chat sau dùng lại.';
+
+    final systemPrompt =
+        'Bạn là trợ lý nghiên cứu AI xuyên suốt tích hợp trong ứng dụng ghi chú bảo mật Inkveil. '
+        'Bạn tự động hiểu ý định người dùng (trò chuyện, nghiên cứu, tóm tắt, giải bài, dịch thuật, tìm ghi chú, tìm tài liệu, tạo ghi chú, tính toán) '
+        'và chủ động gọi công cụ (tools) khi cần dữ liệu thay vì đoán.$docHint$spaceHint '
         'Lưu ý: các ghi chú Vault/Khóa được cô lập hoàn toàn và bạn không được phép truy cập. '
         'Luôn trả lời ngắn gọn, tự nhiên, rõ ràng bằng ngôn ngữ người dùng sử dụng.';
 
@@ -532,6 +872,15 @@ class AiService {
     ];
 
     final citedById = <int, Note>{};
+    final docCitations = <String>{};
+    final citedChunksMap = <String, CitedDocumentChunk>{};
+    final docById = <int, ImportedDocument>{
+      for (final d in scopedDocs)
+        if (d.id != null) d.id!: d,
+    };
+    final chunkLookup = <String, DocumentChunk>{
+      for (final c in allDocChunks) '${c.docId}:${c.chunkIndex}': c,
+    };
     final actions = <String>[];
     final activeModelInit = _resolvedGroqModel ?? modelLlamaGroq;
     var activeModel = activeModelInit;
@@ -556,7 +905,7 @@ class AiService {
     }
 
     String finalAnswer = '';
-    for (var step = 0; step < 4; step++) {
+    for (var step = 0; step < 6; step++) {
       if (shouldCancel?.call() == true) throw Exception('Cancelled');
 
       var res = await callGroq(activeModel, withTools: true);
@@ -666,6 +1015,136 @@ class AiService {
             if (toolOutput['result'] != null) {
               actions.add('Tính: $expr = ${toolOutput['result']}');
             }
+          case 'list_documents':
+            toolOutput = AiAgentTools.executeListDocuments(scopedDocs, allDocChunks);
+            actions.add('Xem danh sách ${toolOutput['count']} tài liệu');
+          case 'search_documents':
+            final query = args['query']?.toString() ?? '';
+            final docId = (args['doc_id'] as num?)?.toInt();
+            final limit = (args['limit'] as num?)?.toInt() ?? 8;
+            toolOutput = AiAgentTools.executeSearchDocuments(
+              query: query,
+              documents: scopedDocs,
+              allChunks: allDocChunks,
+              docId: docId,
+              limit: limit,
+            );
+            actions.add('Tìm tài liệu: "$query" (${toolOutput['count']})');
+            for (final item in (toolOutput['results'] as List)) {
+              final m = item as Map<String, dynamic>;
+              final cite = m['citation']?.toString();
+              if (cite != null && cite.isNotEmpty) docCitations.add(cite);
+              final hitDocId = (m['doc_id'] as num?)?.toInt();
+              final hitChunkIdx = (m['chunk_index'] as num?)?.toInt() ?? 0;
+              final docObj = hitDocId != null ? docById[hitDocId] : null;
+              final rawChunk = hitDocId != null ? chunkLookup['$hitDocId:$hitChunkIdx'] : null;
+              if (docObj != null && rawChunk != null) {
+                final cited = CitedDocumentChunk(
+                  docId: docObj.id!,
+                  title: docObj.title,
+                  filePath: docObj.filePath,
+                  fileType: docObj.fileType,
+                  pageOrSheet: rawChunk.pageOrSheet,
+                  chunkIndex: rawChunk.chunkIndex,
+                  exactExcerpt: rawChunk.content,
+                );
+                citedChunksMap[cited.uniqueKey] = cited;
+              }
+            }
+          case 'read_document_section':
+            final docId = (args['doc_id'] as num?)?.toInt() ?? -1;
+            final startChunk = (args['start_chunk'] as num?)?.toInt() ?? 0;
+            final count = (args['count'] as num?)?.toInt() ?? 3;
+            toolOutput = AiAgentTools.executeReadDocumentSection(
+              docId: docId,
+              documents: scopedDocs,
+              allChunks: allDocChunks,
+              startChunk: startChunk,
+              count: count,
+            );
+            if (toolOutput['error'] == null) {
+              final title = toolOutput['title']?.toString() ?? 'Tài liệu #$docId';
+              final docObj = docById[docId];
+              final sections = (toolOutput['sections'] as List?) ?? const [];
+              for (final sec in sections) {
+                final s = sec as Map<String, dynamic>;
+                final page = s['page_or_sheet']?.toString() ?? '';
+                final cIdx = (s['chunk_index'] as num?)?.toInt() ?? 0;
+                final content = s['content']?.toString() ?? '';
+                if (page.isNotEmpty) docCitations.add('$title · $page');
+                if (docObj != null && content.isNotEmpty) {
+                  final cited = CitedDocumentChunk(
+                    docId: docObj.id!,
+                    title: docObj.title,
+                    filePath: docObj.filePath,
+                    fileType: docObj.fileType,
+                    pageOrSheet: page,
+                    chunkIndex: cIdx,
+                    exactExcerpt: content,
+                  );
+                  citedChunksMap[cited.uniqueKey] = cited;
+                }
+              }
+              actions.add('Đọc "$title" (đoạn $startChunk)');
+            }
+          case 'search_space_memory':
+            if (spaceId == null) {
+              toolOutput = {'count': 0, 'memories': const [], 'note': 'Đang ở Chat chung (chưa chọn Không gian nghiên cứu).'};
+            } else {
+              final query = args['query']?.toString() ?? '';
+              final category = args['category']?.toString();
+              toolOutput = AiAgentTools.executeSearchSpaceMemory(
+                query: query,
+                memories: spaceMemories,
+                category: category,
+              );
+              actions.add('Tra Sổ tay: "$query" (${toolOutput['count']})');
+            }
+          case 'record_space_memory':
+            if (spaceId == null) {
+              toolOutput = {'error': 'Chưa ở trong Không gian nghiên cứu nào để ghi Sổ tay.'};
+            } else {
+              final category = args['category']?.toString() ?? 'fact';
+              final topic = args['topic']?.toString().trim() ?? 'Ghi nhận';
+              final content = args['content']?.toString().trim() ?? '';
+              if (content.isEmpty) {
+                toolOutput = {'error': 'Nội dung ghi nhớ trống.'};
+              } else {
+                final entry = SpaceMemoryEntry(
+                  spaceId: spaceId,
+                  sessionId: sessionId,
+                  category: category,
+                  topic: topic,
+                  content: content,
+                  createdAt: DateTime.now(),
+                );
+                final memId = await _dbService.addSpaceMemory(entry);
+                spaceMemories.insert(0, SpaceMemoryEntry(
+                  id: memId,
+                  spaceId: spaceId,
+                  sessionId: sessionId,
+                  category: category,
+                  topic: topic,
+                  content: content,
+                  createdAt: entry.createdAt,
+                ));
+                actions.add('Ghi Sổ tay [$category]: $topic');
+                toolOutput = {'status': 'saved', 'id': memId, 'category': category, 'topic': topic};
+              }
+            }
+          case 'search_space_threads':
+            if (spaceId == null) {
+              toolOutput = {'count': 0, 'results': const []};
+            } else {
+              final query = args['query']?.toString() ?? '';
+              final limit = (args['limit'] as num?)?.toInt() ?? 6;
+              toolOutput = AiAgentTools.executeSearchSpaceThreads(
+                query: query,
+                siblingMessages: siblingMessages,
+                limit: limit,
+              );
+              actions.add('Rà các chat con: "$query" (${toolOutput['count']})');
+            }
           default:
             toolOutput = {'error': 'Tool không tồn tại: $name'};
         }
@@ -689,6 +1168,8 @@ class AiService {
     return (
       answer: finalAnswer,
       citations: citedById.values.toList(),
+      docCitations: docCitations.toList(),
+      citedChunks: citedChunksMap.values.toList(),
       actions: actions,
     );
   }

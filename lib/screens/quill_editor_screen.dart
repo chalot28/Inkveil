@@ -35,6 +35,8 @@ class QuillEditorScreen extends StatefulWidget {
   final bool embedded;
   final VoidCallback? onSavedInWorkspace;
   final ValueChanged<Note>? onNoteSaved;
+  final int? initialCharOffset;
+  final String? initialHighlightText;
 
   const QuillEditorScreen({
     super.key,
@@ -42,6 +44,8 @@ class QuillEditorScreen extends StatefulWidget {
     this.embedded = false,
     this.onSavedInWorkspace,
     this.onNoteSaved,
+    this.initialCharOffset,
+    this.initialHighlightText,
   });
 
   @override
@@ -174,6 +178,46 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       _onTextChanged();
     });
     _quillController.addListener(_onSelectionChanged);
+
+    if (widget.initialCharOffset != null ||
+        (widget.initialHighlightText != null &&
+            widget.initialHighlightText!.trim().isNotEmpty)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _jumpToInitialCitation();
+      });
+    }
+  }
+
+  void _jumpToInitialCitation() {
+    if (!mounted) return;
+    final plain = _quillController.document.toPlainText();
+    if (plain.isEmpty) return;
+
+    int? startOffset;
+    int highlightLen = 0;
+
+    final queryText = widget.initialHighlightText?.trim();
+    if (queryText != null && queryText.isNotEmpty) {
+      final probe = queryText.length > 48 ? queryText.substring(0, 48) : queryText;
+      final idx = plain.toLowerCase().indexOf(probe.toLowerCase());
+      if (idx >= 0) {
+        startOffset = idx;
+        highlightLen = probe.length;
+      }
+    }
+
+    startOffset ??= widget.initialCharOffset;
+    if (startOffset == null) return;
+
+    final maxOffset = (plain.length - 1).clamp(0, plain.length);
+    final safeStart = startOffset.clamp(0, maxOffset);
+    final safeEnd = (safeStart + highlightLen).clamp(safeStart, maxOffset);
+
+    _editorFocusNode.requestFocus();
+    _quillController.updateSelection(
+      TextSelection(baseOffset: safeStart, extentOffset: safeEnd),
+      ChangeSource.local,
+    );
   }
 
   void _loadContent() {
@@ -1056,9 +1100,23 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              _isEditing ? 'Chỉnh sửa' : 'Ghi chú',
-              overflow: TextOverflow.ellipsis,
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _titleController,
+              builder: (context, value, _) {
+                final title = value.text.trim();
+                return Text(
+                  title.isEmpty ? 'Ghi chú chưa đặt tên' : title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: title.isEmpty
+                        ? colorScheme.onSurfaceVariant
+                        : colorScheme.onSurface,
+                  ),
+                );
+              },
             ),
             if (_isDictating)
               const Text(
@@ -1297,137 +1355,163 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
             flex: 3,
             child: Stack(
               children: [
-                Column(
-                  children: [
-                    if (_aiBlocked)
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                        color: M3ETokens.vaultSafeEmerald.withValues(alpha: 0.14),
-                        child: const Row(
-                          children: [
-                            Icon(Icons.shield, size: 15, color: M3ETokens.vaultSafeEmerald),
-                            SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                'Chế độ Zero-Knowledge: Ghi chú này bị cấm tuyệt đối gửi cho AI.',
-                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                              ),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final sidePad =
+                        ((constraints.maxWidth - 760) / 2).clamp(20.0, double.infinity);
+                    return Column(
+                      children: [
+                        if (_aiBlocked)
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                            color: M3ETokens.vaultSafeEmerald.withValues(alpha: 0.14),
+                            child: const Row(
+                              children: [
+                                Icon(Icons.shield, size: 15, color: M3ETokens.vaultSafeEmerald),
+                                SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Chế độ Zero-Knowledge: Ghi chú này bị cấm tuyệt đối gửi cho AI.',
+                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ],
-                        ),
-                      ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-                      child: TextField(
-                        controller: _titleController,
-                        style: Theme.of(context).textTheme.headlineSmall,
-                        decoration: const InputDecoration(
-                          hintText: 'Tiêu đề ghi chú...',
-                          border: InputBorder.none,
-                        ),
-                      ),
-                    ),
-                    if (_tags.isNotEmpty) _buildTagsBar(colorScheme),
-                    if (_duplicates.isNotEmpty)
-                      Container(
-                        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: M3ETokens.vaultOpenAmber.withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.content_copy_outlined, size: 16, color: M3ETokens.vaultOpenAmber),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                'Có thể trùng với "${_duplicates.first.note.title}" (${(_duplicates.first.similarity * 100).round()}%)',
-                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
-                                overflow: TextOverflow.ellipsis,
-                              ),
+                          ),
+                        Padding(
+                          padding: EdgeInsets.fromLTRB(sidePad, 22, sidePad, 6),
+                          child: TextField(
+                            controller: _titleController,
+                            maxLines: null,
+                            textCapitalization: TextCapitalization.sentences,
+                            style: TextStyle(
+                              fontSize: 30,
+                              fontWeight: FontWeight.w700,
+                              height: 1.24,
+                              letterSpacing: -0.5,
+                              color: colorScheme.onSurface,
                             ),
-                            TextButton(
-                              onPressed: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(builder: (_) => QuillEditorScreen(note: _duplicates.first.note)),
+                            decoration: InputDecoration(
+                              hintText: 'Tiêu đề ghi chú...',
+                              hintStyle: TextStyle(
+                                color: colorScheme.onSurfaceVariant.withValues(alpha: 0.42),
+                                fontWeight: FontWeight.w700,
+                              ),
+                              border: InputBorder.none,
+                              isCollapsed: true,
+                            ),
+                          ),
+                        ),
+                        if (_tags.isNotEmpty)
+                          Padding(
+                            padding: EdgeInsets.symmetric(horizontal: (sidePad - 16).clamp(0.0, double.infinity)),
+                            child: _buildTagsBar(colorScheme),
+                          ),
+                        if (_duplicates.isNotEmpty)
+                          Container(
+                            margin: EdgeInsets.symmetric(horizontal: sidePad, vertical: 4),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: M3ETokens.vaultOpenAmber.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(Icons.content_copy_outlined, size: 16, color: M3ETokens.vaultOpenAmber),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Có thể trùng với "${_duplicates.first.note.title}" (${(_duplicates.first.similarity * 100).round()}%)',
+                                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: () {
+                                    Navigator.push(
+                                      context,
+                                      MaterialPageRoute(builder: (_) => QuillEditorScreen(note: _duplicates.first.note)),
+                                    );
+                                  },
+                                  child: const Text('Xem'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        if (_liveMathResult != null) _buildMathBanner(colorScheme),
+                        _buildMeetingBanner(colorScheme),
+                        if (_isCompanionOpen) _buildActionRibbon(colorScheme),
+                        Expanded(
+                          key: _editorAreaKey,
+                          child: Listener(
+                            onPointerDown: (e) {
+                              _pointerDownPos = e.position;
+                              _pointerDownButtons = e.buttons;
+                              _removeSelectionOverlay();
+                              // When the user clicks outside any table cell into
+                              // QuillEditor prose, immediately unfocus the table
+                              // cell so its TextInputConnection closes before
+                              // QuillRawEditor opens its own.
+                              final insideTable =
+                                  _tableGuard.consumePointerDownInTable();
+                              if (_tableGuard.isTableFocused && !insideTable) {
+                                _tableGuard.exitTableFocus(
+                                  editorFocusNode: _editorFocusNode,
+                                );
+                              }
+                            },
+                            onPointerUp: _handleEditorPointerUp,
+                            child: RepaintBoundary(
+                              child: ValueListenableBuilder<bool>(
+                                valueListenable: _tableGuard.isFocused,
+                                builder: (context, tableFocused, _) {
+                                  return QuillEditor.basic(
+                                  controller: _quillController,
+                                  focusNode: _editorFocusNode,
+                                  scrollController: _editorScrollController,
+                                  config: QuillEditorConfig(
+                                    showCursor: !tableFocused,
+                                    paintCursorAboveText: true,
+                                    customStyles: _buildEditorStyles(colorScheme),
+                                    onTapDown: (_, _) =>
+                                        _tableGuard.handleEditorTapDown(),
+                                    onTapUp: (_, _) =>
+                                        _tableGuard.handleEditorTapUp(),
+                                    onKeyPressed: (_, _) =>
+                                        _tableGuard.isTableFocused
+                                            ? KeyEventResult.ignored
+                                            : null,
+                                    embedBuilders: [
+                                      TableEmbedBuilder(
+                                        editorFocusNode: _editorFocusNode,
+                                        guard: _tableGuard,
+                                      ),
+                                    ],
+                                    contextMenuBuilder: _buildUnifiedContextMenu,
+                                    padding: EdgeInsets.fromLTRB(
+                                      sidePad,
+                                      10,
+                                      sidePad,
+                                      96,
+                                    ),
+                                    placeholder:
+                                        'Bắt đầu viết... (/ lệnh nhanh, [[ nối note, = tính toán)',
+                                  ),
                                 );
                               },
-                              child: const Text('Xem'),
                             ),
-                          ],
+                          ),
                         ),
                       ),
-                    if (_liveMathResult != null) _buildMathBanner(colorScheme),
-                    _buildMeetingBanner(colorScheme),
-                    if (_isCompanionOpen) _buildActionRibbon(colorScheme),
-                    Expanded(
-                      key: _editorAreaKey,
-                      child: Listener(
-                        onPointerDown: (e) {
-                          _pointerDownPos = e.position;
-                          _pointerDownButtons = e.buttons;
-                          _removeSelectionOverlay();
-                          // When the user clicks outside any table cell into
-                          // QuillEditor prose, immediately unfocus the table
-                          // cell so its TextInputConnection closes before
-                          // QuillRawEditor opens its own.
-                          final insideTable =
-                              _tableGuard.consumePointerDownInTable();
-                          if (_tableGuard.isTableFocused && !insideTable) {
-                            _tableGuard.exitTableFocus(
-                              editorFocusNode: _editorFocusNode,
-                            );
-                          }
-                        },
-                        onPointerUp: _handleEditorPointerUp,
-                        child: RepaintBoundary(
-                          child: ValueListenableBuilder<bool>(
-                            valueListenable: _tableGuard.isFocused,
-                            builder: (context, tableFocused, _) {
-                              return QuillEditor.basic(
-                              controller: _quillController,
-                              focusNode: _editorFocusNode,
-                              scrollController: _editorScrollController,
-                              config: QuillEditorConfig(
-                                showCursor: !tableFocused,
-                                paintCursorAboveText: true,
-                                onTapDown: (_, _) =>
-                                    _tableGuard.handleEditorTapDown(),
-                                onTapUp: (_, _) =>
-                                    _tableGuard.handleEditorTapUp(),
-                                onKeyPressed: (_, _) =>
-                                    _tableGuard.isTableFocused
-                                        ? KeyEventResult.ignored
-                                        : null,
-                                embedBuilders: [
-                                  TableEmbedBuilder(
-                                    editorFocusNode: _editorFocusNode,
-                                    guard: _tableGuard,
-                                  ),
-                                ],
-                                contextMenuBuilder: _buildUnifiedContextMenu,
-                                padding: const EdgeInsets.fromLTRB(
-                                  18,
-                                  8,
-                                  18,
-                                  28,
-                                ),
-                                placeholder:
-                                    'Bắt đầu viết... (/ lệnh nhanh, [[ nối note, = tính toán)',
-                              ),
-                            );
-                          },
-                        ),
-                      ),
-                    ),
-                  ),
-                    if (_backlinks.isNotEmpty) _buildBacklinksFooter(colorScheme),
-                    // Keep editor content and backlinks strictly above the floating toolbar dock.
-                    const SizedBox(height: 74),
-                  ],
+                        if (_backlinks.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 74),
+                            child: _buildBacklinksFooter(colorScheme),
+                          ),
+                      ],
+                    );
+                  },
                 ),
                 // AI / Dictation / Offline Transcription translucent veil overlay
                 ValueListenableBuilder<bool>(
@@ -1463,52 +1547,12 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                   right: 14,
                   bottom: 14,
                   child: SafeArea(
-                      top: false,
-                      child: Material(
-                        elevation: 4,
-                        shadowColor: Colors.black.withValues(alpha: 0.14),
-                        color: colorScheme.surfaceContainerHigh,
-                        borderRadius: BorderRadius.circular(999),
-                        clipBehavior: Clip.antiAlias,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          child: QuillSimpleToolbar(
-                            controller: _quillController,
-                            config: QuillSimpleToolbarConfig(
-                              multiRowsDisplay: false,
-                              showAlignmentButtons: false,
-                              showBackgroundColorButton: true,
-                              showColorButton: true,
-                              showFontFamily: false,
-                              showFontSize: false,
-                              showSubscript: false,
-                              showSuperscript: false,
-                              toolbarSectionSpacing: 2,
-                              buttonOptions: QuillSimpleToolbarButtonOptions(
-                                base: QuillToolbarBaseButtonOptions(
-                                  iconSize: 15,
-                                  iconTheme: QuillIconTheme(
-                                    iconButtonSelectedData: IconButtonData(
-                                      color: colorScheme.onPrimaryContainer,
-                                      style: IconButton.styleFrom(
-                                        backgroundColor: colorScheme.primaryContainer,
-                                        shape: const CircleBorder(),
-                                      ),
-                                    ),
-                                    iconButtonUnselectedData: IconButtonData(
-                                      color: colorScheme.onSurfaceVariant,
-                                      style: IconButton.styleFrom(
-                                        shape: const CircleBorder(),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
+                    top: false,
+                    child: _FloatingQuillToolbar(
+                      controller: _quillController,
+                      colorScheme: colorScheme,
                     ),
+                  ),
                   ),
               ],
             ),
@@ -2339,6 +2383,112 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     );
   }
 
+  DefaultStyles _buildEditorStyles(ColorScheme colorScheme) {
+    final bodyColor = colorScheme.onSurface.withValues(alpha: 0.92);
+    final mutedColor = colorScheme.onSurfaceVariant;
+    final baseBodyStyle = TextStyle(
+      fontSize: 15.5,
+      height: 1.62,
+      color: bodyColor,
+      letterSpacing: 0.05,
+    );
+
+    return DefaultStyles(
+      paragraph: DefaultTextBlockStyle(
+        baseBodyStyle,
+        HorizontalSpacing.zero,
+        const VerticalSpacing(4, 4),
+        VerticalSpacing.zero,
+        null,
+      ),
+      h1: DefaultTextBlockStyle(
+        TextStyle(
+          fontSize: 25,
+          fontWeight: FontWeight.w700,
+          height: 1.3,
+          letterSpacing: -0.35,
+          color: colorScheme.onSurface,
+        ),
+        HorizontalSpacing.zero,
+        const VerticalSpacing(18, 6),
+        VerticalSpacing.zero,
+        null,
+      ),
+      h2: DefaultTextBlockStyle(
+        TextStyle(
+          fontSize: 20.5,
+          fontWeight: FontWeight.w700,
+          height: 1.35,
+          letterSpacing: -0.2,
+          color: colorScheme.onSurface,
+        ),
+        HorizontalSpacing.zero,
+        const VerticalSpacing(14, 4),
+        VerticalSpacing.zero,
+        null,
+      ),
+      h3: DefaultTextBlockStyle(
+        TextStyle(
+          fontSize: 17.5,
+          fontWeight: FontWeight.w600,
+          height: 1.4,
+          color: colorScheme.onSurface,
+        ),
+        HorizontalSpacing.zero,
+        const VerticalSpacing(12, 3),
+        VerticalSpacing.zero,
+        null,
+      ),
+      lists: DefaultListBlockStyle(
+        baseBodyStyle,
+        HorizontalSpacing.zero,
+        const VerticalSpacing(3, 3),
+        VerticalSpacing.zero,
+        null,
+        null,
+      ),
+      quote: DefaultTextBlockStyle(
+        TextStyle(
+          fontSize: 15.5,
+          height: 1.6,
+          color: mutedColor,
+          fontStyle: FontStyle.italic,
+        ),
+        const HorizontalSpacing(14, 0),
+        const VerticalSpacing(8, 8),
+        VerticalSpacing.zero,
+        BoxDecoration(
+          border: Border(
+            left: BorderSide(
+              color: colorScheme.primary.withValues(alpha: 0.65),
+              width: 3,
+            ),
+          ),
+        ),
+      ),
+      inlineCode: InlineCodeStyle(
+        style: TextStyle(
+          fontSize: 14,
+          fontFamily: 'monospace',
+          color: colorScheme.primary,
+          backgroundColor: colorScheme.surfaceContainerHighest.withValues(alpha: 0.7),
+        ),
+        radius: const Radius.circular(5),
+      ),
+      placeHolder: DefaultTextBlockStyle(
+        TextStyle(
+          fontSize: 15.5,
+          height: 1.62,
+          color: mutedColor.withValues(alpha: 0.42),
+        ),
+        HorizontalSpacing.zero,
+        const VerticalSpacing(4, 4),
+        VerticalSpacing.zero,
+        null,
+      ),
+    );
+  }
+
   Widget _buildBacklinksFooter(ColorScheme colorScheme) {
     return Container(
       width: double.infinity,
@@ -2373,6 +2523,245 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 .toList(),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _FloatingQuillToolbar extends StatefulWidget {
+  const _FloatingQuillToolbar({
+    required this.controller,
+    required this.colorScheme,
+  });
+
+  final QuillController controller;
+  final ColorScheme colorScheme;
+
+  @override
+  State<_FloatingQuillToolbar> createState() => _FloatingQuillToolbarState();
+}
+
+class _FloatingQuillToolbarState extends State<_FloatingQuillToolbar> {
+  final ScrollController _scrollController = ScrollController();
+  bool _canScrollLeft = false;
+  bool _canScrollRight = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_updateScrollHints);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_updateScrollHints);
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _updateScrollHints() {
+    if (!mounted || !_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final left = pos.pixels > pos.minScrollExtent + 1;
+    final right = pos.pixels < pos.maxScrollExtent - 1;
+    if (left != _canScrollLeft || right != _canScrollRight) {
+      setState(() {
+        _canScrollLeft = left;
+        _canScrollRight = right;
+      });
+    }
+  }
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is PointerScrollEvent && _scrollController.hasClients) {
+      final delta = event.scrollDelta.dy != 0
+          ? event.scrollDelta.dy
+          : event.scrollDelta.dx;
+      final target = (_scrollController.offset + delta).clamp(
+        _scrollController.position.minScrollExtent,
+        _scrollController.position.maxScrollExtent,
+      );
+      _scrollController.jumpTo(target);
+    }
+  }
+
+  void _scrollBy(double delta) {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final target = (pos.pixels + delta).clamp(
+      pos.minScrollExtent,
+      pos.maxScrollExtent,
+    );
+    _scrollController.animateTo(
+      target,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  Widget _buildEdgeArrow({
+    required IconData icon,
+    required VoidCallback onTap,
+    required ColorScheme colorScheme,
+    required bool visible,
+  }) {
+    return IgnorePointer(
+      ignoring: !visible,
+      child: AnimatedOpacity(
+        opacity: visible ? 1.0 : 0.0,
+        duration: const Duration(milliseconds: 160),
+        child: Material(
+          color: colorScheme.surfaceContainerHigh.withValues(alpha: 0.92),
+          surfaceTintColor: Colors.transparent,
+          shape: const CircleBorder(),
+          elevation: 0,
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.all(4),
+              child: Icon(
+                icon,
+                size: 16,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = widget.colorScheme;
+    final fadeColorLeft = _canScrollLeft ? Colors.transparent : Colors.black;
+    final fadeColorRight = _canScrollRight ? Colors.transparent : Colors.black;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(999),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.14),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: Material(
+          type: MaterialType.transparency,
+          child: NotificationListener<ScrollMetricsNotification>(
+        onNotification: (_) {
+          _updateScrollHints();
+          return false;
+        },
+        child: Listener(
+          onPointerSignal: _onPointerSignal,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              ShaderMask(
+                blendMode: BlendMode.dstIn,
+                shaderCallback: (bounds) => LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  colors: [
+                    fadeColorLeft,
+                    Colors.black,
+                    Colors.black,
+                    fadeColorRight,
+                  ],
+                  stops: const [0.0, 0.07, 0.93, 1.0],
+                ).createShader(bounds),
+                child: ScrollConfiguration(
+                  behavior: ScrollConfiguration.of(context).copyWith(
+                    scrollbars: false,
+                    overscroll: false,
+                    dragDevices: {
+                      PointerDeviceKind.touch,
+                      PointerDeviceKind.mouse,
+                      PointerDeviceKind.trackpad,
+                      PointerDeviceKind.stylus,
+                    },
+                  ),
+                  child: SingleChildScrollView(
+                    controller: _scrollController,
+                    scrollDirection: Axis.horizontal,
+                    physics: const ClampingScrollPhysics(),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 26,
+                      vertical: 3,
+                    ),
+                    child: QuillSimpleToolbar(
+                      controller: widget.controller,
+                      config: QuillSimpleToolbarConfig(
+                        color: Colors.transparent,
+                        multiRowsDisplay: true,
+                        toolbarSize: 32,
+                        sectionDividerColor:
+                            colorScheme.outlineVariant.withValues(alpha: 0.55),
+                        showAlignmentButtons: false,
+                        showBackgroundColorButton: true,
+                        showColorButton: true,
+                        showFontFamily: false,
+                        showFontSize: false,
+                        showSearchButton: false,
+                        showSubscript: false,
+                        showSuperscript: false,
+                        toolbarSectionSpacing: 2,
+                        buttonOptions: QuillSimpleToolbarButtonOptions(
+                          base: QuillToolbarBaseButtonOptions(
+                            iconSize: 15,
+                            iconTheme: QuillIconTheme(
+                              iconButtonSelectedData: IconButtonData(
+                                color: colorScheme.onPrimaryContainer,
+                                style: IconButton.styleFrom(
+                                  backgroundColor: colorScheme.primaryContainer,
+                                  shape: const CircleBorder(),
+                                ),
+                              ),
+                              iconButtonUnselectedData: IconButtonData(
+                                color: colorScheme.onSurfaceVariant,
+                                style: IconButton.styleFrom(
+                                  shape: const CircleBorder(),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 6,
+                child: _buildEdgeArrow(
+                  icon: Icons.chevron_left_rounded,
+                  onTap: () => _scrollBy(-180),
+                  colorScheme: colorScheme,
+                  visible: _canScrollLeft,
+                ),
+              ),
+              Positioned(
+                right: 6,
+                child: _buildEdgeArrow(
+                  icon: Icons.chevron_right_rounded,
+                  onTap: () => _scrollBy(180),
+                  colorScheme: colorScheme,
+                  visible: _canScrollRight,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+        ),
       ),
     );
   }

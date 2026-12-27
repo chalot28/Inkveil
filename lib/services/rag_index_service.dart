@@ -1,7 +1,10 @@
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 
+import '../models/imported_document.dart';
 import '../models/note.dart';
 import 'ai_context_filter.dart';
+import 'embedding_service.dart';
 import 'export_service.dart';
 
 /// A single indexed chunk extracted from an unlocked, non-vault note.
@@ -11,6 +14,8 @@ class RagChunk {
   final String text;
   final Map<String, int> termFreq;
   final int tokenCount;
+  final int chunkIndex;
+  final int charOffset;
 
   const RagChunk({
     required this.noteId,
@@ -18,6 +23,8 @@ class RagChunk {
     required this.text,
     required this.termFreq,
     required this.tokenCount,
+    this.chunkIndex = 0,
+    this.charOffset = 0,
   });
 }
 
@@ -29,6 +36,9 @@ class RagSearchHit {
   final String bestChunk;
   final String snippet;
   final List<String> matchedTerms;
+  final int charOffset;
+  final double semanticScore;
+  final String retrievalMode; // 'bm25' or 'hybrid'
 
   const RagSearchHit({
     required this.note,
@@ -37,7 +47,93 @@ class RagSearchHit {
     required this.bestChunk,
     required this.snippet,
     required this.matchedTerms,
+    this.charOffset = 0,
+    this.semanticScore = 0.0,
+    this.retrievalMode = 'bm25',
   });
+}
+
+/// Unified citation-ready hit across both Notes and Imported Documents (PDF/DOCX/XLSX).
+class UnifiedRagHit {
+  final String sourceType; // 'note' or 'doc'
+  final int sourceId;
+  final String title;
+  final String? pageOrSheet;
+  final String? fileType;
+  final String? filePath;
+  final Note? note;
+  final ImportedDocument? document;
+  final double score;
+  final double normalizedScore;
+  final double semanticScore;
+  final String retrievalMode; // 'bm25' or 'hybrid'
+  final String bestChunk;
+  final String snippet;
+  final int charOffset;
+
+  const UnifiedRagHit({
+    required this.sourceType,
+    required this.sourceId,
+    required this.title,
+    this.pageOrSheet,
+    this.fileType,
+    this.filePath,
+    this.note,
+    this.document,
+    required this.score,
+    required this.normalizedScore,
+    this.semanticScore = 0.0,
+    this.retrievalMode = 'bm25',
+    required this.bestChunk,
+    required this.snippet,
+    this.charOffset = 0,
+  });
+
+  String get citationLabel {
+    if (sourceType == 'doc' && pageOrSheet != null && pageOrSheet!.isNotEmpty) {
+      return '$title · $pageOrSheet';
+    }
+    return title.trim().isEmpty ? 'Không có tiêu đề' : title;
+  }
+}
+
+/// Lightweight descriptor of a chunk that can be embedded and cached by contentHash.
+class IndexableChunkDescriptor {
+  final String sourceType; // 'note' or 'doc'
+  final int sourceId;
+  final int chunkIndex;
+  final String contentHash;
+  final String text;
+
+  const IndexableChunkDescriptor({
+    required this.sourceType,
+    required this.sourceId,
+    required this.chunkIndex,
+    required this.contentHash,
+    required this.text,
+  });
+
+  String get key => '$sourceType:$sourceId:$chunkIndex';
+}
+
+/// Top-level Isolate-safe cosine similarity scoring over a batch of vectors.
+List<MapEntry<String, double>> _scoreVectorsInIsolate(
+  ({
+    Float32List queryVector,
+    List<String> keys,
+    List<Float32List> vectors,
+  }) payload,
+) {
+  final q = payload.queryVector;
+  final out = <MapEntry<String, double>>[];
+  for (var i = 0; i < payload.keys.length; i++) {
+    final sim = EmbeddingService.cosineSimilarity(q, payload.vectors[i]);
+    if (sim > 0.15) {
+      out.add(MapEntry(payload.keys[i], sim));
+    }
+  }
+  out.sort((a, b) => b.value.compareTo(a.value));
+  return out;
 }
 
 class _IndexedNoteDoc {
@@ -235,7 +331,9 @@ class RagIndexService {
       final ageDays = max(0, now.difference(doc.note.updatedAt).inDays);
       score += 0.25 / (1.0 + (ageDays / 30.0));
 
-      final bestChunk = _selectBestChunk(doc, uniqueQueryTerms, foldedQuery);
+      final bestChunkObj = _selectBestChunkObj(doc, uniqueQueryTerms, foldedQuery);
+      final bestChunk = bestChunkObj?.text ?? doc.readable;
+      final charOffset = bestChunkObj?.charOffset ?? 0;
       final snippet = _buildSnippet(bestChunk, uniqueQueryTerms, foldedQuery);
 
       hits.add(
@@ -246,6 +344,7 @@ class RagIndexService {
           bestChunk: bestChunk,
           snippet: snippet,
           matchedTerms: matched,
+          charOffset: charOffset,
         ),
       );
     }
@@ -264,6 +363,313 @@ class RagIndexService {
             bestChunk: h.bestChunk,
             snippet: h.snippet,
             matchedTerms: h.matchedTerms,
+            charOffset: h.charOffset,
+            semanticScore: h.semanticScore,
+            retrievalMode: h.retrievalMode,
+          ),
+        )
+        .toList();
+  }
+
+  /// Extracts all indexable non-vault note chunks for incremental embedding caching.
+  List<IndexableChunkDescriptor> extractIndexableNoteChunks(List<Note> rawNotes) {
+    ensureIndex(rawNotes);
+    final out = <IndexableChunkDescriptor>[];
+    for (final doc in _docs) {
+      final noteId = doc.note.id ?? 0;
+      if (noteId <= 0) continue;
+      for (final chunk in doc.chunks) {
+        final composite = '${doc.note.title}\n${chunk.text}'.trim();
+        out.add(
+          IndexableChunkDescriptor(
+            sourceType: 'note',
+            sourceId: noteId,
+            chunkIndex: chunk.chunkIndex,
+            contentHash: EmbeddingService.computeContentHash(composite),
+            text: composite,
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  /// Hybrid search combining BM25 + Semantic Vector Cosine via Reciprocal Rank Fusion (RRF)
+  /// across both non-vault Notes and ready ImportedDocuments.
+  /// Automatically offloads vector similarity to a background Isolate when > 300 vectors.
+  Future<List<UnifiedRagHit>> hybridSearch({
+    required List<Note> rawNotes,
+    required String query,
+    List<ImportedDocument> documents = const [],
+    List<DocumentChunk> documentChunks = const [],
+    Float32List? queryEmbedding,
+    Map<String, ChunkEmbeddingRecord> cachedEmbeddings = const {},
+    int limit = 8,
+  }) async {
+    ensureIndex(rawNotes);
+    final foldedQuery = normalizeText(query);
+    final queryTokens = tokenize(query);
+    final fallbackTokens =
+        queryTokens.isNotEmpty ? queryTokens : tokenizeRaw(query);
+    final uniqueTerms = fallbackTokens.toSet();
+
+    // 1. BM25 candidates from notes
+    final bm25NoteHits = search(rawNotes, query, limit: max(limit * 3, 20));
+    final bm25Candidates = <String, UnifiedRagHit>{};
+    final bm25Order = <String>[];
+
+    for (final h in bm25NoteHits) {
+      final key = 'note:${h.note.id ?? 0}';
+      bm25Order.add(key);
+      bm25Candidates[key] = UnifiedRagHit(
+        sourceType: 'note',
+        sourceId: h.note.id ?? 0,
+        title: h.note.title,
+        note: h.note,
+        score: h.score,
+        normalizedScore: h.normalizedScore,
+        bestChunk: h.bestChunk,
+        snippet: h.snippet,
+        charOffset: h.charOffset,
+        retrievalMode: 'bm25',
+      );
+    }
+
+    // 2. BM25 candidates from imported document chunks
+    final docById = <int, ImportedDocument>{
+      for (final d in documents)
+        if (d.id != null && d.status == 'ready') d.id!: d,
+    };
+
+    if (docById.isNotEmpty && documentChunks.isNotEmpty && foldedQuery.isNotEmpty) {
+      final docHits = <({
+        ImportedDocument doc,
+        DocumentChunk chunk,
+        double score,
+      })>[];
+      for (final chunk in documentChunks) {
+        final doc = docById[chunk.docId];
+        if (doc == null) continue;
+        final foldedChunk = normalizeText('${doc.title} ${chunk.heading ?? ''} ${chunk.content}');
+        var score = 0.0;
+        for (final term in uniqueTerms) {
+          if (foldedChunk.contains(term)) {
+            score += 1.4;
+          }
+        }
+        if (foldedQuery.length >= 3 && foldedChunk.contains(foldedQuery)) {
+          score += _phraseBonus;
+        }
+        if (score > 0) {
+          docHits.add((doc: doc, chunk: chunk, score: score));
+        }
+      }
+      docHits.sort((a, b) => b.score.compareTo(a.score));
+
+      // Keep top chunk per document + allow up to 2 chunks from same large doc if distinct pages
+      final perDocCount = <int, int>{};
+      for (final hit in docHits.take(max(limit * 3, 20))) {
+        final count = perDocCount[hit.doc.id!] ?? 0;
+        if (count >= 2) continue;
+        perDocCount[hit.doc.id!] = count + 1;
+        final key = 'doc:${hit.doc.id}:${hit.chunk.chunkIndex}';
+        bm25Order.add(key);
+        bm25Candidates[key] = UnifiedRagHit(
+          sourceType: 'doc',
+          sourceId: hit.doc.id!,
+          title: hit.doc.title,
+          pageOrSheet: hit.chunk.pageOrSheet,
+          fileType: hit.doc.fileType,
+          filePath: hit.doc.filePath,
+          document: hit.doc,
+          score: hit.score,
+          normalizedScore: 0.0,
+          bestChunk: hit.chunk.content,
+          snippet: _buildSnippet(hit.chunk.content, uniqueTerms, foldedQuery),
+          retrievalMode: 'bm25',
+        );
+      }
+    }
+
+    // 3. Semantic vector similarity (offloaded to Isolate for > 300 cached chunks)
+    final hasSemantic = queryEmbedding != null && cachedEmbeddings.isNotEmpty;
+    final vectorScoresBySource = <String, ({double sim, int chunkIndex})>{};
+    final vectorOrder = <String>[];
+
+    if (hasSemantic) {
+      // Strictly filter cached embeddings to only currently allowed non-vault notes + ready docs
+      final allowedNoteIds = _docs.map((d) => d.note.id).whereType<int>().toSet();
+      final keys = <String>[];
+      final vectors = <Float32List>[];
+
+      for (final rec in cachedEmbeddings.values) {
+        if (rec.sourceType == 'note' && !allowedNoteIds.contains(rec.sourceId)) {
+          continue;
+        }
+        if (rec.sourceType == 'doc' && !docById.containsKey(rec.sourceId)) {
+          continue;
+        }
+        keys.add(rec.key);
+        vectors.add(rec.vector);
+      }
+
+      if (keys.isNotEmpty) {
+        final payload = (
+          queryVector: queryEmbedding,
+          keys: keys,
+          vectors: vectors,
+        );
+        final scored = keys.length > 300
+            ? await compute(_scoreVectorsInIsolate, payload)
+            : _scoreVectorsInIsolate(payload);
+
+        for (final entry in scored.take(max(limit * 4, 30))) {
+          final parts = entry.key.split(':');
+          if (parts.length != 3) continue;
+          final type = parts[0];
+          final id = int.tryParse(parts[1]) ?? 0;
+          final chunkIdx = int.tryParse(parts[2]) ?? 0;
+          final aggKey = type == 'note' ? 'note:$id' : 'doc:$id:$chunkIdx';
+          final existing = vectorScoresBySource[aggKey];
+          if (existing == null || entry.value > existing.sim) {
+            vectorScoresBySource[aggKey] = (sim: entry.value, chunkIndex: chunkIdx);
+          }
+        }
+
+        final sortedVec = vectorScoresBySource.entries.toList()
+          ..sort((a, b) => b.value.sim.compareTo(a.value.sim));
+        for (final e in sortedVec) {
+          vectorOrder.add(e.key);
+        }
+      }
+    }
+
+    // 4. Reciprocal Rank Fusion (RRF, k = 60)
+    const rrfK = 60.0;
+    final rrfScores = <String, double>{};
+    for (var i = 0; i < bm25Order.length; i++) {
+      final k = bm25Order[i];
+      rrfScores[k] = (rrfScores[k] ?? 0.0) + (1.0 / (rrfK + i + 1));
+    }
+    for (var i = 0; i < vectorOrder.length; i++) {
+      final k = vectorOrder[i];
+      // Slight boost for semantic vector rank so synonyms & conceptual queries shine
+      rrfScores[k] = (rrfScores[k] ?? 0.0) + (1.15 / (rrfK + i + 1));
+    }
+
+    if (rrfScores.isEmpty) return const [];
+
+    // Materialize any semantic-only candidates that weren't in BM25
+    final docByNoteId = <int, _IndexedNoteDoc>{
+      for (final d in _docs)
+        if (d.note.id != null) d.note.id!: d,
+    };
+    final docChunkLookup = <String, DocumentChunk>{
+      for (final c in documentChunks) 'doc:${c.docId}:${c.chunkIndex}': c,
+    };
+
+    final merged = <UnifiedRagHit>[];
+    for (final entry in rrfScores.entries) {
+      final key = entry.key;
+      final rrf = entry.value;
+      final vecInfo = vectorScoresBySource[key];
+      final semScore = vecInfo?.sim ?? 0.0;
+      final mode = hasSemantic && semScore > 0 ? 'hybrid' : 'bm25';
+
+      final existing = bm25Candidates[key];
+      if (existing != null) {
+        merged.add(
+          UnifiedRagHit(
+            sourceType: existing.sourceType,
+            sourceId: existing.sourceId,
+            title: existing.title,
+            pageOrSheet: existing.pageOrSheet,
+            fileType: existing.fileType,
+            filePath: existing.filePath,
+            note: existing.note,
+            document: existing.document,
+            score: rrf,
+            normalizedScore: 0.0,
+            semanticScore: semScore,
+            retrievalMode: mode,
+            bestChunk: existing.bestChunk,
+            snippet: existing.snippet,
+            charOffset: existing.charOffset,
+          ),
+        );
+      } else if (key.startsWith('note:')) {
+        final noteId = int.tryParse(key.substring(5)) ?? 0;
+        final doc = docByNoteId[noteId];
+        if (doc == null) continue;
+        final chunkIdx = vecInfo?.chunkIndex ?? 0;
+        final chunk = (chunkIdx >= 0 && chunkIdx < doc.chunks.length)
+            ? doc.chunks[chunkIdx]
+            : (doc.chunks.isNotEmpty ? doc.chunks.first : null);
+        final chunkText = chunk?.text ?? doc.readable;
+        merged.add(
+          UnifiedRagHit(
+            sourceType: 'note',
+            sourceId: noteId,
+            title: doc.note.title,
+            note: doc.note,
+            score: rrf,
+            normalizedScore: 0.0,
+            semanticScore: semScore,
+            retrievalMode: mode,
+            bestChunk: chunkText,
+            snippet: _truncate(chunkText.replaceAll(RegExp(r'\s+'), ' '), 140),
+            charOffset: chunk?.charOffset ?? 0,
+          ),
+        );
+      } else if (key.startsWith('doc:')) {
+        final chunk = docChunkLookup[key];
+        if (chunk == null) continue;
+        final doc = docById[chunk.docId];
+        if (doc == null) continue;
+        merged.add(
+          UnifiedRagHit(
+            sourceType: 'doc',
+            sourceId: doc.id!,
+            title: doc.title,
+            pageOrSheet: chunk.pageOrSheet,
+            fileType: doc.fileType,
+            filePath: doc.filePath,
+            document: doc,
+            score: rrf,
+            normalizedScore: 0.0,
+            semanticScore: semScore,
+            retrievalMode: mode,
+            bestChunk: chunk.content,
+            snippet: _truncate(chunk.content.replaceAll(RegExp(r'\s+'), ' '), 140),
+          ),
+        );
+      }
+    }
+
+    merged.sort((a, b) => b.score.compareTo(a.score));
+    if (merged.isEmpty) return const [];
+    final topScore = merged.first.score;
+
+    return merged
+        .take(limit)
+        .map(
+          (h) => UnifiedRagHit(
+            sourceType: h.sourceType,
+            sourceId: h.sourceId,
+            title: h.title,
+            pageOrSheet: h.pageOrSheet,
+            fileType: h.fileType,
+            filePath: h.filePath,
+            note: h.note,
+            document: h.document,
+            score: h.score,
+            normalizedScore:
+                topScore > 0 ? (h.score / topScore).clamp(0.0, 1.0) : 0.0,
+            semanticScore: h.semanticScore,
+            retrievalMode: h.retrievalMode,
+            bestChunk: h.bestChunk,
+            snippet: h.snippet,
+            charOffset: h.charOffset,
           ),
         )
         .toList();
@@ -371,12 +777,16 @@ class RagIndexService {
           text: _truncate(readable, _targetChunkChars),
           termFreq: _countFreq(tokens),
           tokenCount: tokens.length,
+          chunkIndex: 0,
+          charOffset: 0,
         ),
       ];
     }
 
     final chunks = <RagChunk>[];
     final current = StringBuffer();
+    var currentStartOffset = 0;
+    var searchCursor = 0;
 
     void flush() {
       final text = current.toString().trim();
@@ -389,27 +799,39 @@ class RagIndexService {
           text: text,
           termFreq: _countFreq(tokens),
           tokenCount: tokens.length,
+          chunkIndex: chunks.length,
+          charOffset: currentStartOffset,
         ),
       );
       current.clear();
     }
 
     for (final para in paragraphs) {
+      final foundAt = readable.indexOf(para, searchCursor);
+      final paraOffset = foundAt >= 0 ? foundAt : searchCursor;
+      if (foundAt >= 0) {
+        searchCursor = foundAt + para.length;
+      }
+
       if (current.length > 0 && current.length + para.length + 2 > _targetChunkChars) {
         flush();
       }
       if (para.length > _targetChunkChars) {
-        // Split very long single paragraph cleanly
         var start = 0;
         while (start < para.length) {
           final end = min(start + _targetChunkChars, para.length);
+          currentStartOffset = paraOffset + start;
           current.write(para.substring(start, end));
           flush();
-          start = end - 60; // slight overlap for context continuity
+          start = end - 60;
           if (start <= 0 || end >= para.length) break;
         }
       } else {
-        if (current.length > 0) current.write('\n\n');
+        if (current.isEmpty) {
+          currentStartOffset = paraOffset;
+        } else {
+          current.write('\n\n');
+        }
         current.write(para);
       }
     }
@@ -418,12 +840,12 @@ class RagIndexService {
     return chunks;
   }
 
-  String _selectBestChunk(
+  RagChunk? _selectBestChunkObj(
     _IndexedNoteDoc doc,
     Set<String> terms,
     String foldedQuery,
   ) {
-    if (doc.chunks.isEmpty) return doc.readable;
+    if (doc.chunks.isEmpty) return null;
     var best = doc.chunks.first;
     var bestScore = -1.0;
 
@@ -446,7 +868,7 @@ class RagIndexService {
         best = chunk;
       }
     }
-    return best.text;
+    return best;
   }
 
   String _buildSnippet(

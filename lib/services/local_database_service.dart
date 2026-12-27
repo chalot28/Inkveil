@@ -1,10 +1,14 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:path/path.dart';
+import '../models/imported_document.dart';
 import '../models/note.dart';
 import '../models/note_revision.dart';
+import '../models/research_space.dart';
 import 'auth_service.dart';
+import 'embedding_service.dart';
 import 'package:path_provider/path_provider.dart';
 
 class LocalDatabaseService {
@@ -31,7 +35,7 @@ class LocalDatabaseService {
 
     return await openDatabase(
       path,
-      version: 12,
+      version: 14,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE notes (
@@ -68,7 +72,8 @@ class LocalDatabaseService {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            user_id TEXT
+            user_id TEXT,
+            space_id INTEGER
           )
         ''');
 
@@ -97,6 +102,90 @@ class LocalDatabaseService {
             saved_at TEXT NOT NULL
           )
         ''');
+
+        await db.execute('''
+          CREATE TABLE chunk_embeddings (
+            source_type TEXT NOT NULL,
+            source_id INTEGER NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            model TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            user_id TEXT,
+            PRIMARY KEY (source_type, source_id, chunk_index, model)
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE imported_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            file_type TEXT NOT NULL,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            sha256 TEXT NOT NULL,
+            page_count INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'ready',
+            error_message TEXT,
+            created_at TEXT NOT NULL,
+            user_id TEXT
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE document_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL,
+            page_or_sheet TEXT NOT NULL,
+            heading TEXT,
+            content TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            FOREIGN KEY(doc_id) REFERENCES imported_documents(id) ON DELETE CASCADE
+          )
+        ''');
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_document_chunks_doc_id ON document_chunks(doc_id)',
+        );
+
+        await db.execute('''
+          CREATE TABLE research_spaces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            user_id TEXT
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE space_documents (
+            space_id INTEGER NOT NULL,
+            doc_id INTEGER NOT NULL,
+            added_at TEXT NOT NULL,
+            PRIMARY KEY (space_id, doc_id),
+            FOREIGN KEY(space_id) REFERENCES research_spaces(id) ON DELETE CASCADE,
+            FOREIGN KEY(doc_id) REFERENCES imported_documents(id) ON DELETE CASCADE
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE space_memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            space_id INTEGER NOT NULL,
+            session_id INTEGER,
+            category TEXT NOT NULL DEFAULT 'fact',
+            topic TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            user_id TEXT,
+            FOREIGN KEY(space_id) REFERENCES research_spaces(id) ON DELETE CASCADE
+          )
+        ''');
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_space_memories_space_id ON space_memories(space_id)',
+        );
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -228,6 +317,91 @@ class LocalDatabaseService {
               saved_at TEXT NOT NULL
             )
           ''');
+        }
+        if (oldVersion < 13) {
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS chunk_embeddings (
+              source_type TEXT NOT NULL,
+              source_id INTEGER NOT NULL,
+              chunk_index INTEGER NOT NULL,
+              content_hash TEXT NOT NULL,
+              embedding BLOB NOT NULL,
+              model TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              user_id TEXT,
+              PRIMARY KEY (source_type, source_id, chunk_index, model)
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS imported_documents (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              title TEXT NOT NULL,
+              file_path TEXT NOT NULL,
+              file_type TEXT NOT NULL,
+              file_size INTEGER NOT NULL DEFAULT 0,
+              sha256 TEXT NOT NULL,
+              page_count INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'ready',
+              error_message TEXT,
+              created_at TEXT NOT NULL,
+              user_id TEXT
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS document_chunks (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              doc_id INTEGER NOT NULL,
+              page_or_sheet TEXT NOT NULL,
+              heading TEXT,
+              content TEXT NOT NULL,
+              chunk_index INTEGER NOT NULL,
+              FOREIGN KEY(doc_id) REFERENCES imported_documents(id) ON DELETE CASCADE
+            )
+          ''');
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_document_chunks_doc_id ON document_chunks(doc_id)',
+          );
+        }
+        if (oldVersion < 14) {
+          try {
+            await db.execute('ALTER TABLE chat_sessions ADD COLUMN space_id INTEGER');
+          } catch (_) {}
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS research_spaces (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              title TEXT NOT NULL,
+              description TEXT DEFAULT '',
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              user_id TEXT
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS space_documents (
+              space_id INTEGER NOT NULL,
+              doc_id INTEGER NOT NULL,
+              added_at TEXT NOT NULL,
+              PRIMARY KEY (space_id, doc_id),
+              FOREIGN KEY(space_id) REFERENCES research_spaces(id) ON DELETE CASCADE,
+              FOREIGN KEY(doc_id) REFERENCES imported_documents(id) ON DELETE CASCADE
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS space_memories (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              space_id INTEGER NOT NULL,
+              session_id INTEGER,
+              category TEXT NOT NULL DEFAULT 'fact',
+              topic TEXT NOT NULL,
+              content TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              user_id TEXT,
+              FOREIGN KEY(space_id) REFERENCES research_spaces(id) ON DELETE CASCADE
+            )
+          ''');
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_space_memories_space_id ON space_memories(space_id)',
+          );
         }
       },
     );
@@ -532,23 +706,39 @@ class LocalDatabaseService {
 
   // === Chat Session Methods ===
 
-  Future<int> createChatSession(String title) async {
+  Future<int> createChatSession(String title, {int? spaceId}) async {
     final db = await database;
     final userId = await _getCurrentUserId();
     return await db.insert('chat_sessions', {
       'title': title,
       'created_at': DateTime.now().toIso8601String(),
       'user_id': userId,
+      'space_id': spaceId,
     });
   }
 
-  Future<List<Map<String, dynamic>>> getChatSessions() async {
+  Future<List<Map<String, dynamic>>> getChatSessions({
+    int? spaceId,
+    bool filterBySpace = false,
+  }) async {
     final db = await database;
     final userId = await _getCurrentUserId();
+    final whereParts = <String>[
+      'user_id ${userId == null ? 'IS NULL' : '= ?'}',
+    ];
+    final args = <Object?>[if (userId != null) userId];
+    if (filterBySpace) {
+      if (spaceId == null) {
+        whereParts.add('space_id IS NULL');
+      } else {
+        whereParts.add('space_id = ?');
+        args.add(spaceId);
+      }
+    }
     return await db.query(
       'chat_sessions',
-      where: 'user_id ${userId == null ? 'IS NULL' : '= ?'}',
-      whereArgs: userId == null ? [] : [userId],
+      where: whereParts.join(' AND '),
+      whereArgs: args,
       orderBy: 'created_at DESC',
     );
   }
@@ -670,5 +860,320 @@ class LocalDatabaseService {
       orderBy: 'id DESC',
     );
     return rows.map((r) => NoteRevision.fromJson(r)).toList();
+  }
+
+  // === Hybrid RAG Chunk Embeddings (Compact Float32 BLOB Cache) ===
+
+  Future<void> upsertChunkEmbeddings(
+    List<ChunkEmbeddingRecord> records,
+  ) async {
+    if (records.isEmpty) return;
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    final batch = db.batch();
+    for (final rec in records) {
+      batch.insert(
+        'chunk_embeddings',
+        {
+          'source_type': rec.sourceType,
+          'source_id': rec.sourceId,
+          'chunk_index': rec.chunkIndex,
+          'content_hash': rec.contentHash,
+          'embedding': EmbeddingService.encodeVector(rec.vector),
+          'model': rec.model,
+          'updated_at': rec.updatedAt.toIso8601String(),
+          'user_id': userId,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  Future<Map<String, ChunkEmbeddingRecord>> getChunkEmbeddings({
+    String? sourceType,
+    String model = EmbeddingService.defaultModel,
+  }) async {
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    final whereParts = <String>[
+      'model = ?',
+      'user_id ${userId == null ? 'IS NULL' : '= ?'}',
+    ];
+    final args = <Object?>[
+      model,
+      if (userId != null) userId,
+    ];
+    if (sourceType != null) {
+      whereParts.add('source_type = ?');
+      args.add(sourceType);
+    }
+    final rows = await db.query(
+      'chunk_embeddings',
+      where: whereParts.join(' AND '),
+      whereArgs: args,
+    );
+    final result = <String, ChunkEmbeddingRecord>{};
+    for (final row in rows) {
+      final blob = row['embedding'];
+      if (blob is! Uint8List || blob.isEmpty) continue;
+      final rec = ChunkEmbeddingRecord(
+        sourceType: (row['source_type'] ?? 'note').toString(),
+        sourceId: (row['source_id'] as num).toInt(),
+        chunkIndex: (row['chunk_index'] as num).toInt(),
+        contentHash: (row['content_hash'] ?? '').toString(),
+        vector: EmbeddingService.decodeVector(blob),
+        model: (row['model'] ?? model).toString(),
+        updatedAt: DateTime.tryParse((row['updated_at'] ?? '').toString()) ??
+            DateTime.now(),
+      );
+      result[rec.key] = rec;
+    }
+    return result;
+  }
+
+  Future<void> deleteEmbeddingsForSource(String sourceType, int sourceId) async {
+    final db = await database;
+    await db.delete(
+      'chunk_embeddings',
+      where: 'source_type = ? AND source_id = ?',
+      whereArgs: [sourceType, sourceId],
+    );
+  }
+
+  // === Imported Documents (NotebookLM-Local) ===
+
+  Future<ImportedDocument?> getImportedDocumentBySha256(String sha256Hex) async {
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    final rows = await db.query(
+      'imported_documents',
+      where: 'sha256 = ? AND user_id ${userId == null ? 'IS NULL' : '= ?'}',
+      whereArgs: userId == null ? [sha256Hex] : [sha256Hex, userId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return ImportedDocument.fromMap(rows.first);
+  }
+
+  Future<int> insertImportedDocument(
+    ImportedDocument doc,
+    List<DocumentChunk> chunks,
+  ) async {
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    return await db.transaction((txn) async {
+      final map = doc.toMap();
+      map['user_id'] = doc.userId ?? userId;
+      map.remove('id');
+      final docId = await txn.insert('imported_documents', map);
+
+      final batch = txn.batch();
+      for (final chunk in chunks) {
+        batch.insert('document_chunks', {
+          'doc_id': docId,
+          'page_or_sheet': chunk.pageOrSheet,
+          'heading': chunk.heading,
+          'content': chunk.content,
+          'chunk_index': chunk.chunkIndex,
+        });
+      }
+      await batch.commit(noResult: true);
+      return docId;
+    });
+  }
+
+  Future<List<ImportedDocument>> getAllImportedDocuments() async {
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    final rows = await db.query(
+      'imported_documents',
+      where: 'user_id ${userId == null ? 'IS NULL' : '= ?'}',
+      whereArgs: userId == null ? [] : [userId],
+      orderBy: 'created_at DESC',
+    );
+    return rows.map(ImportedDocument.fromMap).toList();
+  }
+
+  Future<List<DocumentChunk>> getDocumentChunks(int docId) async {
+    final db = await database;
+    final rows = await db.query(
+      'document_chunks',
+      where: 'doc_id = ?',
+      whereArgs: [docId],
+      orderBy: 'chunk_index ASC',
+    );
+    return rows.map(DocumentChunk.fromMap).toList();
+  }
+
+  Future<List<DocumentChunk>> getAllDocumentChunks() async {
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    final rows = await db.rawQuery('''
+      SELECT c.*
+      FROM document_chunks c
+      INNER JOIN imported_documents d ON d.id = c.doc_id
+      WHERE d.status = 'ready' AND d.user_id ${userId == null ? 'IS NULL' : '= ?'}
+      ORDER BY c.doc_id ASC, c.chunk_index ASC
+    ''', userId == null ? [] : [userId]);
+    return rows.map(DocumentChunk.fromMap).toList();
+  }
+
+  Future<void> deleteImportedDocument(int docId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('document_chunks', where: 'doc_id = ?', whereArgs: [docId]);
+      await txn.delete(
+        'chunk_embeddings',
+        where: 'source_type = ? AND source_id = ?',
+        whereArgs: ['doc', docId],
+      );
+      await txn.delete('imported_documents', where: 'id = ?', whereArgs: [docId]);
+    });
+  }
+
+  // === Research Spaces (Multi-Thread Workspaces + Self-Learning Notebook) ===
+
+  Future<int> createResearchSpace(String title, {String description = ''}) async {
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    final now = DateTime.now().toIso8601String();
+    return await db.insert('research_spaces', {
+      'title': title.trim(),
+      'description': description.trim(),
+      'created_at': now,
+      'updated_at': now,
+      'user_id': userId,
+    });
+  }
+
+  Future<List<ResearchSpace>> getAllResearchSpaces() async {
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    final rows = await db.query(
+      'research_spaces',
+      where: 'user_id ${userId == null ? 'IS NULL' : '= ?'}',
+      whereArgs: userId == null ? [] : [userId],
+      orderBy: 'updated_at DESC',
+    );
+    return rows.map(ResearchSpace.fromMap).toList();
+  }
+
+  Future<void> deleteResearchSpace(int spaceId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('space_documents', where: 'space_id = ?', whereArgs: [spaceId]);
+      await txn.delete('space_memories', where: 'space_id = ?', whereArgs: [spaceId]);
+      // Detach chat sessions back to general space rather than losing history
+      await txn.update(
+        'chat_sessions',
+        {'space_id': null},
+        where: 'space_id = ?',
+        whereArgs: [spaceId],
+      );
+      await txn.delete('research_spaces', where: 'id = ?', whereArgs: [spaceId]);
+    });
+  }
+
+  Future<void> attachDocumentToSpace(int spaceId, int docId) async {
+    final db = await database;
+    await db.insert(
+      'space_documents',
+      {
+        'space_id': spaceId,
+        'doc_id': docId,
+        'added_at': DateTime.now().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+  }
+
+  Future<void> detachDocumentFromSpace(int spaceId, int docId) async {
+    final db = await database;
+    await db.delete(
+      'space_documents',
+      where: 'space_id = ? AND doc_id = ?',
+      whereArgs: [spaceId, docId],
+    );
+  }
+
+  Future<Set<int>> getDocumentIdsForSpace(int spaceId) async {
+    final db = await database;
+    final rows = await db.query(
+      'space_documents',
+      columns: ['doc_id'],
+      where: 'space_id = ?',
+      whereArgs: [spaceId],
+    );
+    return rows.map((r) => (r['doc_id'] as num).toInt()).toSet();
+  }
+
+  Future<int> addSpaceMemory(SpaceMemoryEntry entry) async {
+    final db = await database;
+    final userId = await _getCurrentUserId();
+    // Deduplicate identical topic+content in same space
+    final existing = await db.query(
+      'space_memories',
+      where: 'space_id = ? AND lower(topic) = ? AND lower(content) = ?',
+      whereArgs: [
+        entry.spaceId,
+        entry.topic.trim().toLowerCase(),
+        entry.content.trim().toLowerCase(),
+      ],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) {
+      return (existing.first['id'] as num).toInt();
+    }
+    return await db.insert('space_memories', {
+      'space_id': entry.spaceId,
+      'session_id': entry.sessionId,
+      'category': entry.category,
+      'topic': entry.topic.trim(),
+      'content': entry.content.trim(),
+      'created_at': entry.createdAt.toIso8601String(),
+      'user_id': entry.userId ?? userId,
+    });
+  }
+
+  Future<List<SpaceMemoryEntry>> getSpaceMemories(int spaceId) async {
+    final db = await database;
+    final rows = await db.query(
+      'space_memories',
+      where: 'space_id = ?',
+      whereArgs: [spaceId],
+      orderBy: 'created_at DESC',
+    );
+    return rows.map(SpaceMemoryEntry.fromMap).toList();
+  }
+
+  Future<void> deleteSpaceMemory(int memoryId) async {
+    final db = await database;
+    await db.delete('space_memories', where: 'id = ?', whereArgs: [memoryId]);
+  }
+
+  /// Fetches messages across sibling threads inside the same Research Space
+  /// (excluding [excludeSessionId] if provided) for cross-thread Agentic RAG.
+  Future<List<Map<String, dynamic>>> getSiblingThreadMessages({
+    required int spaceId,
+    int? excludeSessionId,
+    int limit = 200,
+  }) async {
+    final db = await database;
+    final whereParts = <String>['s.space_id = ?'];
+    final args = <Object?>[spaceId];
+    if (excludeSessionId != null) {
+      whereParts.add('h.session_id != ?');
+      args.add(excludeSessionId);
+    }
+    args.add(limit);
+    return await db.rawQuery('''
+      SELECT h.id, h.session_id, s.title AS session_title, h.role, h.message, h.timestamp
+      FROM chat_history h
+      INNER JOIN chat_sessions s ON s.id = h.session_id
+      WHERE ${whereParts.join(' AND ')}
+      ORDER BY h.id DESC
+      LIMIT ?
+    ''', args);
   }
 }
