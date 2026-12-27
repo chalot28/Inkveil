@@ -139,7 +139,7 @@ class UpdateService {
     defaultValue: '',
   );
 
-  static String _resolvedVersion = _envVersion.isNotEmpty ? _envVersion : '1.4.1.7';
+  static String _resolvedVersion = _envVersion.isNotEmpty ? _envVersion : '1.4.1.8';
   static String _resolvedBuildNumber = '';
 
   /// Installed app version resolved from `package_info_plus` (or `APP_VERSION` in tests).
