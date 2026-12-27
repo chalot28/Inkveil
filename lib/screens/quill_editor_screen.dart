@@ -60,6 +60,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   final MeetingRecorderService _meetingRecorder = MeetingRecorderService();
   final LiveIndexService _liveIndexService = LiveIndexService();
   int _companionTabIndex = 0; // 0: Chỉ mục sống, 1: Chat AI
+  List<Map<String, dynamic>> _companionChatHistory = [];
   late final SmartSyncScheduler _smartSync;
   bool _isDictating = false;
   int _dictationAnchorOffset = 0;
@@ -1624,6 +1625,15 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                                     'title': _titleController.text,
                                     'content': _quillController.document.toPlainText(),
                                   },
+                                  getLiveNoteTitle: () => _titleController.text,
+                                  getLiveNoteContent: () =>
+                                      _quillController.document.toPlainText(),
+                                  onInsertToNote: _insertAiTextIntoNote,
+                                  onReplaceNote: _replaceNoteContentWithAi,
+                                  companionMessages: _companionChatHistory,
+                                  onCompanionMessagesChanged: (msgs) {
+                                    _companionChatHistory = msgs;
+                                  },
                                 ),
                               ),
                             ),
@@ -1812,26 +1822,48 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                       verticalPadding: 9,
                     ),
                   ),
-                  const Divider(height: 1),
+                  Divider(
+                    height: 1,
+                    color: cs.outlineVariant.withValues(alpha: 0.18),
+                  ),
                   Expanded(
-                    child: sheetTab == 0
-                        ? LiveIndexPanel(
-                            service: _liveIndexService,
-                            onJumpToOffset: (s, e) {
-                              Navigator.pop(ctx);
-                              _jumpToEditorOffset(s, e);
-                            },
-                            onInsertTodo: (todo) {
-                              _insertTodoFromIndex(todo);
-                              Navigator.pop(ctx);
-                            },
-                          )
-                        : GeminiScreen(
-                            initialNote: {
-                              'title': _titleController.text,
-                              'content': _quillController.document.toPlainText(),
-                            },
-                          ),
+                    child: IndexedStack(
+                      index: sheetTab,
+                      children: [
+                        LiveIndexPanel(
+                          service: _liveIndexService,
+                          onJumpToOffset: (s, e) {
+                            Navigator.pop(ctx);
+                            _jumpToEditorOffset(s, e);
+                          },
+                          onInsertTodo: (todo) {
+                            _insertTodoFromIndex(todo);
+                            Navigator.pop(ctx);
+                          },
+                        ),
+                        GeminiScreen(
+                          initialNote: {
+                            'title': _titleController.text,
+                            'content': _quillController.document.toPlainText(),
+                          },
+                          getLiveNoteTitle: () => _titleController.text,
+                          getLiveNoteContent: () =>
+                              _quillController.document.toPlainText(),
+                          onInsertToNote: (text) {
+                            _insertAiTextIntoNote(text);
+                            Navigator.pop(ctx);
+                          },
+                          onReplaceNote: (text) {
+                            _replaceNoteContentWithAi(text);
+                            Navigator.pop(ctx);
+                          },
+                          companionMessages: _companionChatHistory,
+                          onCompanionMessagesChanged: (msgs) {
+                            _companionChatHistory = msgs;
+                          },
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -2487,6 +2519,51 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
         null,
       ),
     );
+  }
+
+  void _insertAiTextIntoNote(String text) {
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    final docLen = _quillController.document.length;
+    final sel = _quillController.selection;
+    final insertAt = (sel.isValid && sel.extentOffset >= 0 && sel.extentOffset < docLen)
+        ? sel.extentOffset
+        : (docLen > 0 ? docLen - 1 : 0);
+    final prefix = insertAt > 0 ? '\n' : '';
+    _quillController.replaceText(
+      insertAt,
+      0,
+      '$prefix$clean\n',
+      TextSelection.collapsed(offset: insertAt + prefix.length + clean.length + 1),
+      ignoreFocus: true,
+    );
+    _editorFocusNode.requestFocus();
+    _onTextChanged();
+  }
+
+  void _replaceNoteContentWithAi(String text) {
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    final len = _quillController.document.length;
+    final replaceLen = len > 0 ? len - 1 : 0;
+    _quillController.replaceText(
+      0,
+      replaceLen,
+      clean,
+      TextSelection.collapsed(offset: clean.length),
+      ignoreFocus: true,
+    );
+    _editorFocusNode.requestFocus();
+    _onTextChanged();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Đã cập nhật nội dung ghi chú (bấm Hoàn tác nếu muốn quay lại)'),
+          duration: Duration(seconds: 3),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
   }
 
   Widget _buildBacklinksFooter(ColorScheme colorScheme) {

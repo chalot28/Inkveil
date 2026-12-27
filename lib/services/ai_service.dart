@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -5,12 +6,14 @@ import 'package:http/http.dart' as http;
 import '../models/imported_document.dart';
 import '../models/note.dart';
 import '../models/research_space.dart';
+import '../models/session_summary.dart';
 import 'ai_agent_tools.dart';
 import 'ai_context_filter.dart';
 import 'embedding_service.dart';
 import 'export_service.dart';
 import 'local_database_service.dart';
 import 'rag_index_service.dart';
+import 'rolling_summary_service.dart';
 import 'sync_service.dart';
 import 'worker_api_client.dart';
 
@@ -684,6 +687,30 @@ class AiService {
             excludeSessionId: sessionId,
           )
         : const <Map<String, dynamic>>[];
+    final activeSummaries = sessionId != null
+        ? await _dbService.getActiveSessionSummaries(sessionId)
+        : const <SessionSummary>[];
+    final summaryContextBlock =
+        RollingSummaryService.formatContextBlock(activeSummaries);
+
+    void scheduleRollingSummary() {
+      if (sessionId == null) return;
+      unawaited(
+        RollingSummaryService().maybeCompressInBackground(
+          sessionId: sessionId,
+          spaceId: spaceId,
+          dbService: _dbService,
+          summarizer: (prompt) => sendMessageGroq(
+            prompt,
+            systemPrompt:
+                'Bạn là bộ nén ngữ cảnh ngắn gọn, chính xác tuyệt đối. Không bình luận thêm, chỉ trả về bản tóm tắt đúng định dạng được yêu cầu.',
+            modelTier: 'fast',
+            maxTokens: 256,
+            temperature: 0.2,
+          ),
+        ),
+      );
+    }
 
     // If user is signed in without a BYOK key, route Agent chat through Go server
     if ((apiKey == null || apiKey.isEmpty) && hasServerAuth) {
@@ -799,9 +826,13 @@ class AiService {
         enrichedUserMsg = '${contextSections.join('\n\n')}\n\nCâu hỏi: $userMessage';
       }
 
-      final fullPrompt = historyText.isNotEmpty
-          ? 'Lịch sử hội thoại gần đây:\n$historyText\n\n$enrichedUserMsg'
-          : enrichedUserMsg;
+      final promptParts = <String>[];
+      if (summaryContextBlock.isNotEmpty) promptParts.add(summaryContextBlock);
+      if (historyText.isNotEmpty) {
+        promptParts.add('Lịch sử hội thoại gần đây:\n$historyText');
+      }
+      promptParts.add(enrichedUserMsg);
+      final fullPrompt = promptParts.join('\n\n');
       final res = await worker.sendAiChat(
         prompt: fullPrompt,
         systemPrompt:
@@ -816,6 +847,7 @@ class AiService {
       final modelName = (res['model'] ?? 'server-go').toString();
       if (saveHistory) {
         await _dbService.addChatMessage('model', answer, modelName, sessionId: sessionId);
+        scheduleRollingSummary();
       }
       return (
         answer: answer,
@@ -850,15 +882,17 @@ class AiService {
         : ' Bạn đang làm việc trong một Không gian nghiên cứu xuyên suốt có Sổ tay Kinh nghiệm (${spaceMemories.length} mục) và các đoạn chat con liên thông. '
             'QUY TRÌNH NGHIÊN CỨU BẮT BUỘC: '
             '(1) Tra search_space_memory để kiểm tra sự thật đã chốt và kinh nghiệm/lỗi từng gặp. '
-            '(2) Nếu tài liệu thiếu thông tin, BẮT BUỘC gọi search_space_threads để rà các đoạn chat con khác xem người dùng từng nhắc tới chưa (VD: ai phụ trách dự án nào) trước khi nói "chưa có thông tin". '
-            '(3) Khi người dùng cung cấp sự thật mới, chốt quyết định, hoặc bạn rút ra bài học/lỗi cần tránh khi tìm kiếm, hãy tự gọi record_space_memory để ghi vào Sổ tay cho các đoạn chat sau dùng lại.';
+            '(2) Nếu cần đối chiếu lại chi tiết nguyên văn từ tin nhắn cũ (kể cả đã bị tóm tắt), hãy gọi search_chat_history và read_chat_history_range — toàn bộ tin nhắn gốc luôn được giữ lại. '
+            '(3) Nếu tài liệu thiếu thông tin, BẮT BUỘC gọi search_space_threads để rà các đoạn chat con khác xem người dùng từng nhắc tới chưa (VD: ai phụ trách dự án nào) trước khi nói "chưa có thông tin". '
+            '(4) Khi người dùng cung cấp sự thật mới, chốt quyết định, hoặc bạn rút ra bài học/lỗi cần tránh khi tìm kiếm, hãy tự gọi record_space_memory để ghi vào Sổ tay cho các đoạn chat sau dùng lại.';
 
     final systemPrompt =
         'Bạn là trợ lý nghiên cứu AI xuyên suốt tích hợp trong ứng dụng ghi chú bảo mật Inkveil. '
         'Bạn tự động hiểu ý định người dùng (trò chuyện, nghiên cứu, tóm tắt, giải bài, dịch thuật, tìm ghi chú, tìm tài liệu, tạo ghi chú, tính toán) '
         'và chủ động gọi công cụ (tools) khi cần dữ liệu thay vì đoán.$docHint$spaceHint '
         'Lưu ý: các ghi chú Vault/Khóa được cô lập hoàn toàn và bạn không được phép truy cập. '
-        'Luôn trả lời ngắn gọn, tự nhiên, rõ ràng bằng ngôn ngữ người dùng sử dụng.';
+        'Luôn trả lời ngắn gọn, tự nhiên, rõ ràng bằng ngôn ngữ người dùng sử dụng.'
+        '${summaryContextBlock.isEmpty ? '' : '\n\n$summaryContextBlock'}';
 
     final messages = <Map<String, dynamic>>[
       {'role': 'system', 'content': systemPrompt},
@@ -1145,6 +1179,44 @@ class AiService {
               );
               actions.add('Rà các chat con: "$query" (${toolOutput['count']})');
             }
+          case 'search_chat_history':
+            if (sessionId == null) {
+              toolOutput = {'count': 0, 'results': const []};
+            } else {
+              final query = args['query']?.toString() ?? '';
+              final limit = (args['limit'] as num?)?.toInt() ?? 8;
+              final allMsgs = await _dbService.getChatHistory(sessionId: sessionId);
+              toolOutput = AiAgentTools.executeSearchChatHistory(
+                query: query,
+                allSessionMessages: allMsgs,
+                limit: limit,
+              );
+              actions.add('Tìm tin cũ: "$query" (${toolOutput['count']})');
+            }
+          case 'read_chat_history_range':
+            if (sessionId == null) {
+              toolOutput = {'count': 0, 'messages': const []};
+            } else {
+              final startMsgId = (args['start_msg_id'] as num?)?.toInt() ?? 0;
+              final count = (args['count'] as num?)?.toInt() ?? 6;
+              final rows = await _dbService.getChatMessagesRange(
+                sessionId: sessionId,
+                startMsgId: startMsgId,
+                count: count,
+              );
+              toolOutput = {
+                'count': rows.length,
+                'messages': rows
+                    .map((m) => {
+                          'msg_id': m['id'],
+                          'role': m['role'],
+                          'message': m['message'],
+                          'timestamp': m['timestamp'],
+                        })
+                    .toList(),
+              };
+              actions.add('Đọc lại tin gốc từ #$startMsgId (${rows.length})');
+            }
           default:
             toolOutput = {'error': 'Tool không tồn tại: $name'};
         }
@@ -1163,6 +1235,7 @@ class AiService {
 
     if (saveHistory) {
       await _dbService.addChatMessage('model', finalAnswer, activeModel, sessionId: sessionId);
+      scheduleRollingSummary();
     }
 
     return (

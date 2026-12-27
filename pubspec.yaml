@@ -2,7 +2,7 @@ name: note
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 1.4.2+0
+version: 1.4.2+1
 
 environment:
   sdk: ^3.10.1

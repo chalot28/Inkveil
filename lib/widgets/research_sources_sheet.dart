@@ -194,7 +194,9 @@ class _ResearchSourcesSheetState extends State<ResearchSourcesSheet> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Nguồn tài liệu (${_selected.length}/${_documents.length})',
+                      _documents.isEmpty
+                          ? 'Tài liệu'
+                          : 'Tài liệu (${_selected.length}/${_documents.length})',
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
                             fontWeight: FontWeight.w700,
                           ),
@@ -265,15 +267,15 @@ class _ResearchSourcesSheetState extends State<ResearchSourcesSheet> {
                                 ),
                                 const SizedBox(height: 10),
                                 const Text(
-                                  'Chưa có tài liệu nào',
+                                  'Chưa có tài liệu',
                                   style: TextStyle(fontWeight: FontWeight.w600),
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  'Thêm PDF, Word (.docx), Excel (.xlsx), MD hoặc TXT để hỏi AI ngay trong khung chat này.',
+                                  'PDF · DOCX · XLSX · TXT · MD',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
-                                    fontSize: 12.5,
+                                    fontSize: 11.5,
                                     color: cs.onSurfaceVariant,
                                   ),
                                 ),

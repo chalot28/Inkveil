@@ -237,6 +237,50 @@ class AiAgentTools {
         },
       },
     },
+    {
+      'type': 'function',
+      'function': {
+        'name': 'search_chat_history',
+        'description':
+            'Tìm kiếm trong TOÀN BỘ lịch sử tin nhắn cũ của cuộc trò chuyện hiện tại (kể cả các tin đã được nén tóm tắt, dù cũ bao lâu). Trả về msg_id để có thể gọi read_chat_history_range đọc nguyên văn.',
+        'parameters': {
+          'type': 'object',
+          'properties': {
+            'query': {
+              'type': 'string',
+              'description': 'Từ khóa cần tìm lại nguyên văn trong lịch sử chat.',
+            },
+            'limit': {
+              'type': 'integer',
+              'description': 'Số tin kết quả tối đa (mặc định 6, tối đa 12).',
+            },
+          },
+          'required': ['query'],
+        },
+      },
+    },
+    {
+      'type': 'function',
+      'function': {
+        'name': 'read_chat_history_range',
+        'description':
+            'Đọc lại NGUYÊN VĂN một đoạn tin nhắn cũ trong cuộc trò chuyện hiện tại bắt đầu từ msg_id (không bị mất bất kỳ số liệu hay chi tiết nào sau khi nén).',
+        'parameters': {
+          'type': 'object',
+          'properties': {
+            'start_msg_id': {
+              'type': 'integer',
+              'description': 'ID tin nhắn bắt đầu đọc lại (lấy từ search_chat_history hoặc [Đoạn cũ #X-#Y]).',
+            },
+            'count': {
+              'type': 'integer',
+              'description': 'Số tin nhắn liên tiếp muốn đọc lại (mặc định 6, tối đa 15).',
+            },
+          },
+          'required': ['start_msg_id'],
+        },
+      },
+    },
   ];
 
   static Map<String, dynamic> executeSearchNotes(String query, List<Note> allNotes) {
@@ -575,6 +619,62 @@ class AiAgentTools {
         return {
           'session_id': h.msg['session_id'],
           'session_title': h.msg['session_title'] ?? 'Đoạn chat khác',
+          'role': h.msg['role'] ?? 'user',
+          'snippet': snippet,
+        };
+      }).toList(),
+    };
+  }
+
+  /// Searches ALL verbatim messages in the current session (even messages already compressed into summaries).
+  static Map<String, dynamic> executeSearchChatHistory({
+    required String query,
+    required List<Map<String, dynamic>> allSessionMessages,
+    int limit = 6,
+  }) {
+    if (allSessionMessages.isEmpty) {
+      return {'count': 0, 'results': const <Map<String, dynamic>>[]};
+    }
+
+    final foldedQuery = RagIndexService.normalizeText(query);
+    final tokens = RagIndexService.tokenize(query);
+    final terms = (tokens.isNotEmpty ? tokens : RagIndexService.tokenizeRaw(query)).toSet();
+    if (terms.isEmpty) {
+      return {'count': 0, 'results': const <Map<String, dynamic>>[]};
+    }
+
+    final scored = <({Map<String, dynamic> msg, double score})>[];
+    for (final m in allSessionMessages) {
+      final text = (m['message'] ?? '').toString();
+      if (text.trim().isEmpty) continue;
+      final folded = RagIndexService.normalizeText(text);
+      final foldedTokens = folded.split(' ').toSet();
+      var score = 0.0;
+      for (final t in terms) {
+        if (foldedTokens.contains(t)) {
+          score += 2.0;
+        } else if (t.length >= 5 && folded.contains(t)) {
+          score += 0.8;
+        }
+      }
+      if (foldedQuery.length >= 3 && folded.contains(foldedQuery)) {
+        score += 2.5;
+      }
+      if (score > 0) {
+        scored.add((msg: m, score: score));
+      }
+    }
+
+    scored.sort((a, b) => b.score.compareTo(a.score));
+    final top = scored.take(limit.clamp(1, 12)).toList();
+
+    return {
+      'count': top.length,
+      'results': top.map((h) {
+        final raw = (h.msg['message'] ?? '').toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+        final snippet = raw.length > 360 ? '${raw.substring(0, 360)}…' : raw;
+        return {
+          'msg_id': h.msg['id'],
           'role': h.msg['role'] ?? 'user',
           'snippet': snippet,
         };

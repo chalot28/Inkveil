@@ -7,6 +7,7 @@ import '../models/imported_document.dart';
 import '../models/note.dart';
 import '../models/note_revision.dart';
 import '../models/research_space.dart';
+import '../models/session_summary.dart';
 import 'auth_service.dart';
 import 'embedding_service.dart';
 import 'package:path_provider/path_provider.dart';
@@ -35,7 +36,7 @@ class LocalDatabaseService {
 
     return await openDatabase(
       path,
-      version: 14,
+      version: 15,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE notes (
@@ -185,6 +186,23 @@ class LocalDatabaseService {
         ''');
         await db.execute(
           'CREATE INDEX IF NOT EXISTS idx_space_memories_space_id ON space_memories(space_id)',
+        );
+
+        await db.execute('''
+          CREATE TABLE session_summaries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL,
+            space_id INTEGER,
+            level INTEGER NOT NULL DEFAULT 1,
+            start_msg_id INTEGER NOT NULL,
+            end_msg_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            is_merged INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+          )
+        ''');
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_session_summaries_session_id ON session_summaries(session_id)',
         );
       },
       onUpgrade: (db, oldVersion, newVersion) async {
@@ -401,6 +419,24 @@ class LocalDatabaseService {
           ''');
           await db.execute(
             'CREATE INDEX IF NOT EXISTS idx_space_memories_space_id ON space_memories(space_id)',
+          );
+        }
+        if (oldVersion < 15) {
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS session_summaries (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              session_id INTEGER NOT NULL,
+              space_id INTEGER,
+              level INTEGER NOT NULL DEFAULT 1,
+              start_msg_id INTEGER NOT NULL,
+              end_msg_id INTEGER NOT NULL,
+              content TEXT NOT NULL,
+              is_merged INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL
+            )
+          ''');
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_session_summaries_session_id ON session_summaries(session_id)',
           );
         }
       },
@@ -755,6 +791,7 @@ class LocalDatabaseService {
       where: 'session_id = ?',
       whereArgs: [sessionId],
     );
+    await deleteSummariesForSession(sessionId);
   }
 
   Future<void> renameChatSession(int sessionId, String newTitle) async {
@@ -1175,5 +1212,69 @@ class LocalDatabaseService {
       ORDER BY h.id DESC
       LIMIT ?
     ''', args);
+  }
+
+  // === Hierarchical Rolling Summaries (Never deletes chat_history) ===
+
+  Future<int> insertSessionSummary(SessionSummary summary) async {
+    final db = await database;
+    final map = summary.toMap()..remove('id');
+    return await db.insert('session_summaries', map);
+  }
+
+  Future<List<SessionSummary>> getActiveSessionSummaries(int sessionId) async {
+    final db = await database;
+    final rows = await db.query(
+      'session_summaries',
+      where: 'session_id = ? AND is_merged = 0',
+      whereArgs: [sessionId],
+      orderBy: 'level DESC, start_msg_id ASC',
+    );
+    return rows.map(SessionSummary.fromMap).toList();
+  }
+
+  Future<void> markSummariesMerged(List<int> summaryIds) async {
+    if (summaryIds.isEmpty) return;
+    final db = await database;
+    final placeholders = List.filled(summaryIds.length, '?').join(',');
+    await db.rawUpdate(
+      'UPDATE session_summaries SET is_merged = 1 WHERE id IN ($placeholders)',
+      summaryIds,
+    );
+  }
+
+  Future<int> getMaxSummarizedMsgId(int sessionId) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      'SELECT COALESCE(MAX(end_msg_id), 0) AS max_id FROM session_summaries WHERE session_id = ?',
+      [sessionId],
+    );
+    if (rows.isEmpty) return 0;
+    return (rows.first['max_id'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<void> deleteSummariesForSession(int sessionId) async {
+    final db = await database;
+    await db.delete(
+      'session_summaries',
+      where: 'session_id = ?',
+      whereArgs: [sessionId],
+    );
+  }
+
+  /// Fetches verbatim messages in a session starting from [startMsgId] for exact recall.
+  Future<List<Map<String, dynamic>>> getChatMessagesRange({
+    required int sessionId,
+    required int startMsgId,
+    int count = 10,
+  }) async {
+    final db = await database;
+    return await db.query(
+      'chat_history',
+      where: 'session_id = ? AND id >= ?',
+      whereArgs: [sessionId, startMsgId],
+      orderBy: 'id ASC',
+      limit: count.clamp(1, 25),
+    );
   }
 }

@@ -26,7 +26,23 @@ import 'quill_editor_screen.dart';
 
 class GeminiScreen extends StatefulWidget {
   final Map<String, String>? initialNote;
-  const GeminiScreen({super.key, this.initialNote});
+  final String Function()? getLiveNoteTitle;
+  final String Function()? getLiveNoteContent;
+  final ValueChanged<String>? onInsertToNote;
+  final ValueChanged<String>? onReplaceNote;
+  final List<Map<String, dynamic>>? companionMessages;
+  final ValueChanged<List<Map<String, dynamic>>>? onCompanionMessagesChanged;
+
+  const GeminiScreen({
+    super.key,
+    this.initialNote,
+    this.getLiveNoteTitle,
+    this.getLiveNoteContent,
+    this.onInsertToNote,
+    this.onReplaceNote,
+    this.companionMessages,
+    this.onCompanionMessagesChanged,
+  });
 
   @override
   State<GeminiScreen> createState() => _GeminiScreenState();
@@ -102,6 +118,9 @@ class _GeminiScreenState extends State<GeminiScreen> {
       final content = (widget.initialNote!['content'] ?? '').toString();
       _mentionedNotes[title] = content;
       _selectedMode = AiMode.noteExpert;
+      if (widget.companionMessages != null && widget.companionMessages!.isNotEmpty) {
+        _chatHistory = List<Map<String, dynamic>>.from(widget.companionMessages!);
+      }
     }
   }
 
@@ -359,8 +378,10 @@ class _GeminiScreenState extends State<GeminiScreen> {
     if (mounted) {
       setState(() {
         _sessions = sessions;
-        _currentSessionId = null;
-        _chatHistory = [];
+        if (widget.companionMessages == null) {
+          _currentSessionId = null;
+          _chatHistory = [];
+        }
       });
     }
   }
@@ -1015,9 +1036,13 @@ class _GeminiScreenState extends State<GeminiScreen> {
     // Automatically attach the currently open note context when invoked from
     // an editor split-view so the user doesn't need to @mention or prefill.
     if (widget.initialNote != null) {
-      final rawTitle = (widget.initialNote!['title'] ?? '').toString().trim();
+      final rawTitle = (widget.getLiveNoteTitle?.call() ??
+              widget.initialNote!['title'] ??
+              '')
+          .trim();
       final displayTitle = rawTitle.isEmpty ? 'Không có tiêu đề' : rawTitle;
-      final currentContent = (widget.initialNote!['content'] ?? '').toString();
+      final currentContent = widget.getLiveNoteContent?.call() ??
+          (widget.initialNote!['content'] ?? '').toString();
       final alreadyMentioned = message.contains('@"$displayTitle"');
       if (!alreadyMentioned &&
           (rawTitle.isNotEmpty || currentContent.trim().isNotEmpty)) {
@@ -1033,6 +1058,9 @@ class _GeminiScreenState extends State<GeminiScreen> {
         'message': message.isEmpty ? "[Hình ảnh]" : message, // Display original message with @"title"
         'image_path': imagePath,
       });
+      widget.onCompanionMessagesChanged?.call(
+        List<Map<String, dynamic>>.from(_chatHistory),
+      );
       _isLoading = true;
       _isCancelled = false;
       _selectedImage = null; // Clear image after send
@@ -1040,12 +1068,14 @@ class _GeminiScreenState extends State<GeminiScreen> {
     _scrollToBottom();
 
     try {
-      // Pass recent conversation context into the Agentic Harness (Groq Tool Calling)
+      // Pass recent raw conversation buffer matching CompressionProfile
+      // (15 newest raw for Normal Chat, 18 newest raw for Research Space).
+      final keepRawCount = _activeSpaceId == null ? 15 : 18;
       final historySlice = _chatHistory
           .where((m) => (m['message']?.toString() ?? '').isNotEmpty)
           .toList();
-      final recent = historySlice.length > 8
-          ? historySlice.sublist(historySlice.length - 8)
+      final recent = historySlice.length > keepRawCount
+          ? historySlice.sublist(historySlice.length - keepRawCount)
           : historySlice;
       final recentFormatted = recent
           .map((m) => {
@@ -1090,6 +1120,9 @@ class _GeminiScreenState extends State<GeminiScreen> {
             'raw_answer': agentRes.answer,
             'cited_chunks': agentRes.citedChunks,
           });
+          widget.onCompanionMessagesChanged?.call(
+            List<Map<String, dynamic>>.from(_chatHistory),
+          );
         });
       }
 
@@ -1194,15 +1227,6 @@ class _GeminiScreenState extends State<GeminiScreen> {
   // === @ Mention Handling ===
 
   void _onTextChanged(String text) {
-    // Only show suggestions for summary and noteExpert modes
-    if (_selectedMode != AiMode.summary && 
-        _selectedMode != AiMode.noteExpert) {
-      if (_showMentionSuggestions) {
-        _hideMentionOverlay();
-      }
-      return;
-    }
-
     // Find the last @ in text
     final lastAtIndex = text.lastIndexOf('@');
     if (lastAtIndex == -1) {
@@ -1212,11 +1236,11 @@ class _GeminiScreenState extends State<GeminiScreen> {
       return;
     }
 
-    // Check if @ is followed by search query
+    // Check if @ is followed by search query (allow spaces for multi-word Vietnamese titles!)
     final afterAt = text.substring(lastAtIndex + 1);
-    
-    // If there's a space after @, hide suggestions
-    if (afterAt.contains(' ')) {
+
+    // Hide if user moved to a new line, already closed a quoted mention, or typed too long past @
+    if (afterAt.contains('\n') || afterAt.startsWith('"') || afterAt.length > 40) {
       if (_showMentionSuggestions) {
         _hideMentionOverlay();
       }
@@ -1233,7 +1257,7 @@ class _GeminiScreenState extends State<GeminiScreen> {
       
       if (mounted) {
         setState(() {
-          _mentionSuggestions = notes.take(5).toList(); // Limit to 5 suggestions
+          _mentionSuggestions = notes.take(8).toList(); // Scrollable inside maxHeight: 220
           _currentMentionQuery = query;
         });
 
@@ -1249,85 +1273,112 @@ class _GeminiScreenState extends State<GeminiScreen> {
   }
 
   void _showMentionOverlay() {
-    if (_mentionOverlay != null || !mounted) return;
-
-    _showMentionSuggestions = true;
-
-    _mentionOverlay = OverlayEntry(
-      builder: (context) => Positioned(
-        bottom: MediaQuery.of(context).viewInsets.bottom + 240, // Higher above keyboard to avoid blocking input
-        left: 16,
-        right: 16,
-        child: Material(
-          elevation: 8,
-          borderRadius: BorderRadius.circular(12),
-          child: Container(
-            constraints: const BoxConstraints(maxHeight: 200),
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.surface,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: Theme.of(context).colorScheme.outlineVariant,
-              ),
-            ),
-            child: ListView.separated(
-              shrinkWrap: true,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              itemCount: _mentionSuggestions.length,
-              separatorBuilder: (context, index) => Divider(
-                height: 1,
-                color: Theme.of(context).colorScheme.outlineVariant,
-              ),
-              itemBuilder: (context, index) {
-                final note = _mentionSuggestions[index];
-                final title = note['title'] ?? 'Không có tiêu đề';
-                final content = note['content'] ?? '';
-                final preview = content.length > 50 
-                    ? '${content.substring(0, 50)}...' 
-                    : content;
-
-                return ListTile(
-                  dense: true,
-                  leading: Icon(
-                    Icons.note_outlined,
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                  title: Text(
-                    title,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: preview.isNotEmpty
-                      ? Text(
-                          preview,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.onSurfaceVariant,
-                          ),
-                        )
-                      : null,
-                  onTap: () => _onNoteMentionSelected(note),
-                );
-              },
-            ),
-          ),
-        ),
-      ),
-    );
-
-    Overlay.of(context).insert(_mentionOverlay!);
+    if (!mounted) return;
+    setState(() {
+      _showMentionSuggestions = _mentionSuggestions.isNotEmpty;
+    });
   }
 
   void _hideMentionOverlay() {
     _mentionOverlay?.remove();
     _mentionOverlay = null;
-    _showMentionSuggestions = false;
+    if (!mounted) {
+      _showMentionSuggestions = false;
+      _mentionSuggestions = [];
+      _currentMentionQuery = '';
+      return;
+    }
     setState(() {
+      _showMentionSuggestions = false;
       _mentionSuggestions = [];
       _currentMentionQuery = '';
     });
+  }
+
+  Widget _buildInlineMentionSuggestions(ThemeData theme) {
+    final cs = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: Container(
+        constraints: const BoxConstraints(maxHeight: 220),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: cs.outlineVariant.withValues(alpha: 0.28),
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.2),
+              blurRadius: 14,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(18),
+          child: ListView.separated(
+            shrinkWrap: true,
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            itemCount: _mentionSuggestions.length,
+            separatorBuilder: (_, _) => Divider(
+              height: 1,
+              indent: 14,
+              endIndent: 14,
+              color: cs.outlineVariant.withValues(alpha: 0.2),
+            ),
+            itemBuilder: (context, index) {
+              final note = _mentionSuggestions[index];
+              final title = (note['title'] ?? '').toString().trim().isEmpty
+                  ? 'Không có tiêu đề'
+                  : (note['title'] ?? '').toString();
+              final rawContent = (note['content'] ?? '')
+                  .toString()
+                  .replaceAll(RegExp(r'\s+'), ' ')
+                  .trim();
+              final preview = rawContent.length > 60
+                  ? '${rawContent.substring(0, 60)}…'
+                  : rawContent;
+
+              return InkWell(
+                onTap: () => _onNoteMentionSelected(note),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 9,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      if (preview.isNotEmpty)
+                        Text(
+                          preview,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
   }
 
   void _onNoteMentionSelected(Map<String, dynamic> note) {
@@ -1400,52 +1451,114 @@ class _GeminiScreenState extends State<GeminiScreen> {
   }
 
   void _showAttachmentOptions() {
-    showModalBottomSheet(
+    final cs = Theme.of(context).colorScheme;
+    final inSpace = _activeSpaceId != null;
+
+    Widget buildTile({
+      required IconData icon,
+      required String label,
+      required VoidCallback onTap,
+      bool accent = false,
+    }) {
+      return Expanded(
+        child: Material(
+          color: cs.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(20),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(20),
+            onTap: () {
+              Navigator.pop(context);
+              onTap();
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: accent
+                          ? cs.primaryContainer
+                          : cs.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Icon(
+                      icon,
+                      size: 22,
+                      color: accent
+                          ? cs.onPrimaryContainer
+                          : cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    showModalBottomSheet<void>(
       context: context,
+      backgroundColor: cs.surfaceContainerLow,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
       builder: (context) {
         return SafeArea(
-          child: Wrap(
-            children: [
-              if (_activeSpaceId != null)
-                ListTile(
-                  leading: const Icon(Icons.upload_file_rounded),
-                  title: const Text('Tài liệu (PDF, Word, Excel)'),
-                  subtitle: const Text('Nhập vào nguồn RAG của Không gian này'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    _openSourcesSheet();
-                  },
-                )
-              else
-                ListTile(
-                  leading: const Icon(Icons.create_new_folder_outlined),
-                  title: const Text('Tạo Không gian để tải tài liệu'),
-                  subtitle: const Text('Chế độ Mặc định không đính kèm file'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    _showCreateSpaceDialog();
-                  },
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 18),
+                  decoration: BoxDecoration(
+                    color: cs.outlineVariant.withValues(alpha: 0.7),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                 ),
-              ListTile(
-                leading: const Icon(Icons.photo_library),
-                title: const Text('Thư viện'),
-                onTap: () {
-                  Navigator.pop(context);
-                  _pickImage(ImageSource.gallery);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.camera_alt),
-                title: const Text('Camera'),
-                onTap: () {
-                  Navigator.pop(context);
-                  _pickImage(ImageSource.camera);
-                },
-              ),
-            ],
+                Row(
+                  children: [
+                    buildTile(
+                      icon: Icons.photo_camera_rounded,
+                      label: 'Camera',
+                      onTap: () => _pickImage(ImageSource.camera),
+                    ),
+                    const SizedBox(width: 10),
+                    buildTile(
+                      icon: Icons.photo_library_rounded,
+                      label: 'Thư viện',
+                      onTap: () => _pickImage(ImageSource.gallery),
+                    ),
+                    if (inSpace) ...[
+                      const SizedBox(width: 10),
+                      buildTile(
+                        icon: Icons.upload_file_rounded,
+                        label: 'Tài liệu',
+                        accent: true,
+                        onTap: _openSourcesSheet,
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
           ),
         );
       },
@@ -1798,10 +1911,12 @@ class _GeminiScreenState extends State<GeminiScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isCompanion = widget.initialNote != null;
     
     return Scaffold(
       key: _scaffoldKey,
-      drawer: Drawer(
+      backgroundColor: isCompanion ? Colors.transparent : null,
+      drawer: isCompanion ? null : Drawer(
         backgroundColor: theme.colorScheme.surfaceContainerLow,
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.horizontal(right: Radius.circular(24)),
@@ -1837,39 +1952,185 @@ class _GeminiScreenState extends State<GeminiScreen> {
                 ),
               ),
 
+              // Standalone primary mode: Chat
               Padding(
-                padding: const EdgeInsets.fromLTRB(12, 2, 12, 12),
-                child: FilledButton.tonalIcon(
-                  onPressed: () {
-                    Navigator.pop(context); // Close drawer
-                    _createNewSession();
+                padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
+                child: _buildSpaceRow(
+                  cs: theme.colorScheme,
+                  icon: Icons.chat_bubble_outline_rounded,
+                  selectedIcon: Icons.chat_bubble_rounded,
+                  label: 'Chat',
+                  selected: _activeSpaceId == null,
+                  onTap: () {
+                    Navigator.pop(context);
+                    _selectSpace(null);
                   },
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: const Text(
-                    'Cuộc trò chuyện mới',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                  ),
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size.fromHeight(44),
-                    shape: const StadiumBorder(),
-                    backgroundColor: theme.colorScheme.primaryContainer,
-                    foregroundColor: theme.colorScheme.onPrimaryContainer,
-                  ),
                 ),
               ),
 
-              if (_sessions.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                child: Divider(
+                  height: 1,
+                  color: theme.colorScheme.outlineVariant.withValues(alpha: 0.25),
+                ),
+              ),
+
+              // Không gian nghiên cứu section (100% parity with desktop)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 2, 10, 6),
+                child: Row(
+                  children: [
+                    Text(
+                      'Không gian nghiên cứu',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.3,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const Spacer(),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () {
+                        Navigator.pop(context);
+                        _showCreateSpaceDialog();
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.add_rounded, size: 15, color: theme.colorScheme.primary),
+                            const SizedBox(width: 2),
+                            Text(
+                              'Tạo',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: theme.colorScheme.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              if (_spaces.isEmpty)
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 2, 18, 6),
+                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 6),
                   child: Text(
-                    'Gần đây',
+                    'Chưa có không gian nào',
                     style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.72),
+                      fontSize: 12,
+                      color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.65),
                     ),
                   ),
+                )
+              else
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 168),
+                  child: ListView(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    children: [
+                      ..._spaces.take(5).map(
+                        (sp) => _buildSpaceRow(
+                          cs: theme.colorScheme,
+                          icon: Icons.folder_outlined,
+                          selectedIcon: Icons.folder_rounded,
+                          label: sp.title,
+                          selected: _activeSpaceId == sp.id,
+                          onTap: () {
+                            Navigator.pop(context);
+                            _selectSpace(sp.id);
+                          },
+                          onDelete: sp.id == null
+                              ? null
+                              : () async {
+                                  await LocalDatabaseService().deleteResearchSpace(sp.id!);
+                                  if (_activeSpaceId == sp.id) {
+                                    _activeSpaceId = null;
+                                  }
+                                  await _loadSpaces();
+                                  await _loadSessions();
+                                },
+                        ),
+                      ),
+                      if (_spaces.length > 5)
+                        InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () {
+                            Navigator.pop(context);
+                            _showAllSpacesDialog();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            child: Row(
+                              children: [
+                                Icon(Icons.search_rounded, size: 15, color: theme.colorScheme.primary),
+                                const SizedBox(width: 8),
+                                Text(
+                                  'Xem tất cả (${_spaces.length})',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.colorScheme.primary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
+
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                child: Divider(
+                  height: 1,
+                  color: theme.colorScheme.outlineVariant.withValues(alpha: 0.25),
+                ),
+              ),
+
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 2, 12, 8),
+                child: Row(
+                  children: [
+                    Text(
+                      'Đoạn chat',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.3,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const Spacer(),
+                    FilledButton.tonalIcon(
+                      onPressed: () {
+                        Navigator.pop(context);
+                        _createNewSession();
+                      },
+                      icon: const Icon(Icons.add_rounded, size: 15),
+                      label: const Text(
+                        'Mới',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      ),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        minimumSize: const Size(0, 30),
+                        shape: const StadiumBorder(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
               Expanded(
                 child: _sessions.isEmpty
@@ -1950,16 +2211,6 @@ class _GeminiScreenState extends State<GeminiScreen> {
                                       padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
                                       child: Row(
                                         children: [
-                                          Icon(
-                                            isSelected
-                                                ? Icons.chat_bubble_rounded
-                                                : Icons.chat_bubble_outline_rounded,
-                                            size: 16,
-                                            color: isSelected
-                                                ? theme.colorScheme.onPrimaryContainer
-                                                : theme.colorScheme.onSurfaceVariant,
-                                          ),
-                                          const SizedBox(width: 10),
                                           Expanded(
                                             child: Text(
                                               session['title'] ?? 'Đoạn chat',
@@ -2031,17 +2282,69 @@ class _GeminiScreenState extends State<GeminiScreen> {
                         },
                       ),
               ),
+              if (_activeSpaceId != null) ...[
+                Divider(
+                  height: 1,
+                  color: theme.colorScheme.outlineVariant.withValues(alpha: 0.25),
+                ),
+                InkWell(
+                  onTap: () {
+                    Navigator.pop(context);
+                    _openSpaceMemorySheet();
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 12, 16, 12),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.psychology_outlined,
+                          size: 18,
+                          color: theme.colorScheme.primary,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Trí nhớ AI (${_spaceMemories.length})',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: theme.colorScheme.onSurface,
+                            ),
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 18,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
       ),
-      appBar: AppBar(
+      appBar: isCompanion ? null : AppBar(
         automaticallyImplyLeading: false,
-        title: Column(
-          children: [
-            const Text('Inkveil AI'),
-            Text('Trợ lý ghi chú thông minh', style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.primary)),
-          ],
+        title: Builder(
+          builder: (context) {
+            ResearchSpace? activeSpace;
+            if (_activeSpaceId != null) {
+              for (final sp in _spaces) {
+                if (sp.id == _activeSpaceId) {
+                  activeSpace = sp;
+                  break;
+                }
+              }
+            }
+            return Text(
+              activeSpace != null ? activeSpace.title : 'Inkveil AI',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            );
+          },
         ),
         centerTitle: true,
         leading: (widget.initialNote == null && MediaQuery.sizeOf(context).width >= 980)
@@ -2109,10 +2412,22 @@ class _GeminiScreenState extends State<GeminiScreen> {
                 ),
                 onPressed: _openSourcesSheet,
               ),
-          IconButton(
-            tooltip: 'Hỏi kho ghi chú (RAG có trích dẫn)',
-            icon: const Icon(Icons.manage_search),
-            onPressed: _openRagCitationSheet,
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest,
+                shape: BoxShape.circle,
+              ),
+              child: IconButton(
+                tooltip: 'Đoạn chat mới',
+                padding: EdgeInsets.zero,
+                icon: const Icon(Icons.add_rounded, size: 22),
+                onPressed: _createNewSession,
+              ),
+            ),
           ),
         ],
       ),
@@ -2286,6 +2601,10 @@ class _GeminiScreenState extends State<GeminiScreen> {
                     },
                   ),
                 ),
+
+              // Inline @mention suggestions docked cleanly right above the input pill
+              if (_showMentionSuggestions && _mentionSuggestions.isNotEmpty)
+                _buildInlineMentionSuggestions(theme),
 
               // Attached active note context chip (when opened from editor)
               if (widget.initialNote != null)
@@ -2666,6 +2985,57 @@ class _GeminiScreenState extends State<GeminiScreen> {
       child: InkWell(
         borderRadius: BorderRadius.circular(999),
         onTap: resolved != null ? () => _openCitedChunk(resolved) : null,
+        onLongPress: (resolved != null && preview.isNotEmpty)
+            ? () {
+                showModalBottomSheet<void>(
+                  context: context,
+                  useSafeArea: true,
+                  showDragHandle: true,
+                  builder: (ctx) {
+                    final mcs = Theme.of(ctx).colorScheme;
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(18, 4, 18, 22),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${resolved.title} · ${resolved.pageOrSheet}',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: mcs.primary,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxHeight: 280),
+                            child: SingleChildScrollView(
+                              child: SelectableText(
+                                resolved.exactExcerpt.trim(),
+                                style: const TextStyle(fontSize: 14, height: 1.55),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          SizedBox(
+                            width: double.infinity,
+                            child: FilledButton.icon(
+                              onPressed: () {
+                                Navigator.pop(ctx);
+                                _openCitedChunk(resolved);
+                              },
+                              icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                              label: const Text('Mở tài liệu tại đúng vị trí này'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                );
+              }
+            : null,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1.5),
           child: Row(
@@ -2944,9 +3314,100 @@ class _GeminiScreenState extends State<GeminiScreen> {
             ),
             const SizedBox(height: 8),
           ],
-          Row(
-            mainAxisSize: MainAxisSize.min,
+          Wrap(
+            spacing: 10,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
+              if (widget.onInsertToNote != null && rawCopyText.isNotEmpty)
+                Tooltip(
+                  message: 'Chèn vào ghi chú',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () {
+                      widget.onInsertToNote!(rawCopyText);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Đã chèn nội dung vào ghi chú'),
+                          duration: Duration(seconds: 2),
+                          behavior: SnackBarBehavior.floating,
+                        ),
+                      );
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.add_circle_outline_rounded,
+                            size: 14,
+                            color: cs.primary,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            'Chèn',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: cs.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              if (widget.onReplaceNote != null && rawCopyText.isNotEmpty)
+                InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () async {
+                    final confirm = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Thay thế nội dung ghi chú?'),
+                        content: const Text(
+                          'Nội dung hiện tại trong ghi chú sẽ được thay bằng bản AI viết lại (bạn vẫn có thể Hoàn tác trong trình soạn thảo).',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, false),
+                            child: const Text('Hủy'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            child: const Text('Thay thế'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirm == true) {
+                      widget.onReplaceNote!(rawCopyText);
+                    }
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.published_with_changes_rounded,
+                          size: 14,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          'Thay thế',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: cs.onSurfaceVariant,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               InkWell(
                 borderRadius: BorderRadius.circular(999),
                 onTap: () async {
@@ -3585,11 +4046,10 @@ class _GeminiScreenState extends State<GeminiScreen> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          'Nhập PDF, Word (.docx), Excel (.xlsx), MD hoặc TXT để AI tự trích dẫn ngay khi chat.',
+                          'PDF · DOCX · XLSX · TXT · MD',
                           textAlign: TextAlign.center,
                           style: TextStyle(
-                            fontSize: 12,
-                            height: 1.45,
+                            fontSize: 11.5,
                             color: cs.onSurfaceVariant,
                           ),
                         ),
@@ -3930,6 +4390,87 @@ class _GeminiScreenState extends State<GeminiScreen> {
   Widget _buildEmptyAiWorkspace(ThemeData theme) {
     final cs = theme.colorScheme;
     final inSpace = _activeSpaceId != null;
+
+    if (widget.initialNote != null) {
+      final quickActions = <({IconData icon, String label, String prompt})>[
+        (
+          icon: Icons.spellcheck_rounded,
+          label: 'Sửa chính tả & văn phong',
+          prompt:
+              'Hãy sửa lỗi chính tả, ngữ pháp và làm câu chữ mạch lạc hơn cho ghi chú này. '
+              'Bắt buộc giữ nguyên xuống dòng, chia tách từng ý rõ ràng (gạch đầu dòng nếu là danh sách), '
+              'không gộp thành một đoạn văn dài liền nhau. Chỉ trả về phần nội dung đã chỉnh sửa.',
+        ),
+        (
+          icon: Icons.summarize_outlined,
+          label: 'Tóm tắt ý chính',
+          prompt:
+              'Hãy tóm tắt ngắn gọn các ý chính quan trọng nhất của ghi chú này bằng gạch đầu dòng.',
+        ),
+        (
+          icon: Icons.checklist_rounded,
+          label: 'Tách việc cần làm',
+          prompt:
+              'Từ nội dung ghi chú này, hãy trích xuất danh sách các việc cần làm cụ thể (checklist).',
+        ),
+        (
+          icon: Icons.auto_fix_high_rounded,
+          label: 'Viết tiếp / Mở rộng',
+          prompt:
+              'Dựa trên nội dung ghi chú hiện tại, hãy viết tiếp hoặc mở rộng ý tưởng sao cho tự nhiên và rõ ràng hơn.',
+        ),
+      ];
+
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              InkveilAiMark(
+                size: 72,
+                color: cs.primary.withValues(alpha: 0.88),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Trợ lý cho ghi chú này',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: quickActions
+                    .map(
+                      (item) => ActionChip(
+                        avatar: Icon(item.icon, size: 16, color: cs.primary),
+                        label: Text(
+                          item.label,
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        onPressed: () {
+                          _textController.text = item.prompt;
+                          _textController.selection = TextSelection.fromPosition(
+                            TextPosition(offset: item.prompt.length),
+                          );
+                          _textFocusNode.requestFocus();
+                        },
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Center(
       child: Padding(
