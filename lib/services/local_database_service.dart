@@ -37,7 +37,7 @@ class LocalDatabaseService {
 
     return await openDatabase(
       path,
-      version: 15,
+      version: 16,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE notes (
@@ -55,7 +55,12 @@ class LocalDatabaseService {
             is_pinned INTEGER DEFAULT 0,
             is_vault INTEGER DEFAULT 0,
             tags TEXT DEFAULT '[]',
-            user_id TEXT
+            user_id TEXT,
+            collab_project_id TEXT,
+            share_note_id TEXT,
+            my_role TEXT,
+            share_default_role TEXT DEFAULT 'contributor',
+            is_shared INTEGER DEFAULT 0
           )
         ''');
         // AI Tables
@@ -440,6 +445,22 @@ class LocalDatabaseService {
             'CREATE INDEX IF NOT EXISTS idx_session_summaries_session_id ON session_summaries(session_id)',
           );
         }
+        if (oldVersion < 16) {
+          final alters = [
+            'ALTER TABLE notes ADD COLUMN collab_project_id TEXT',
+            'ALTER TABLE notes ADD COLUMN share_note_id TEXT',
+            'ALTER TABLE notes ADD COLUMN my_role TEXT',
+            "ALTER TABLE notes ADD COLUMN share_default_role TEXT DEFAULT 'contributor'",
+            'ALTER TABLE notes ADD COLUMN is_shared INTEGER DEFAULT 0',
+          ];
+          for (final sql in alters) {
+            try {
+              await db.execute(sql);
+            } catch (_) {
+              // Column may already exist on upgraded dev databases.
+            }
+          }
+        }
       },
     );
   }
@@ -510,6 +531,11 @@ class LocalDatabaseService {
       'is_vault': note.isVault ? 1 : 0,
       'tags': jsonEncode(note.tags),
       'user_id': note.userId ?? userId,
+      'collab_project_id': note.collabProjectId,
+      'share_note_id': note.shareNoteId,
+      'my_role': note.myRole,
+      'share_default_role': note.shareDefaultRole,
+      'is_shared': note.isShared ? 1 : 0,
     };
 
     if (note.id != null) {

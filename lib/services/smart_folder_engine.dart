@@ -1,7 +1,7 @@
 import '../models/note.dart';
 import 'wiki_link_parser.dart';
 
-enum SmartFilterKind { all, pinned, favorites, hasLinks, vault, byTag }
+enum SmartFilterKind { all, pinned, favorites, hasLinks, shared, vault, byTag }
 
 class SmartFilter {
   final SmartFilterKind kind;
@@ -13,6 +13,7 @@ class SmartFilter {
   static const SmartFilter pinned = SmartFilter._(SmartFilterKind.pinned);
   static const SmartFilter favorites = SmartFilter._(SmartFilterKind.favorites);
   static const SmartFilter hasLinks = SmartFilter._(SmartFilterKind.hasLinks);
+  static const SmartFilter shared = SmartFilter._(SmartFilterKind.shared);
   static const SmartFilter vault = SmartFilter._(SmartFilterKind.vault);
 
   factory SmartFilter.byTag(String tag) =>
@@ -41,6 +42,8 @@ class SmartFolderEngine {
         return active
             .where((n) => !n.isVault && WikiLinkParser.extractLinks(n.content).isNotEmpty)
             .toList();
+      case SmartFilterKind.shared:
+        return active.where((n) => !n.isVault && n.isShared).toList();
       case SmartFilterKind.vault:
         return active.where((n) => n.isVault).toList();
       case SmartFilterKind.byTag:

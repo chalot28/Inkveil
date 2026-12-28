@@ -15,6 +15,11 @@ class Note {
   final bool isVault;
   final List<String> tags;
   final String? userId;
+  final String? collabProjectId;
+  final String? shareNoteId;
+  final String? myRole; // 'owner' | 'contributor' | 'proposer' | 'viewer'
+  final String shareDefaultRole; // 'contributor' | 'proposer' | 'viewer'
+  final bool isShared;
 
   Note({
     this.id,
@@ -31,11 +36,20 @@ class Note {
     this.isVault = false,
     this.tags = const [],
     this.userId,
+    this.collabProjectId,
+    this.shareNoteId,
+    this.myRole,
+    this.shareDefaultRole = 'contributor',
+    this.isShared = false,
   });
 
   bool get isLocked =>
       (passwordHash != null && passwordHash!.isNotEmpty) ||
       (password != null && password!.isNotEmpty);
+
+  bool get isShareOwner => !isShared || myRole == null || myRole == 'owner';
+  bool get isReadOnlyShare => isShared && myRole == 'viewer';
+  bool get isProposerShare => isShared && myRole == 'proposer';
 
   factory Note.fromJson(Map<String, dynamic> json) {
     int? parsedId;
@@ -86,6 +100,13 @@ class Note {
       isVault: parseBool(json['is_vault']),
       tags: parsedTags,
       userId: json['user_id']?.toString(),
+      collabProjectId: json['collab_project_id']?.toString(),
+      shareNoteId: json['share_note_id']?.toString(),
+      myRole: json['my_role']?.toString(),
+      shareDefaultRole: json['share_default_role']?.toString().isNotEmpty == true
+          ? json['share_default_role'].toString()
+          : 'contributor',
+      isShared: parseBool(json['is_shared']),
     );
   }
 
@@ -105,6 +126,11 @@ class Note {
       'is_vault': isVault ? 1 : 0,
       'tags': jsonEncode(tags),
       'user_id': userId,
+      'collab_project_id': collabProjectId,
+      'share_note_id': shareNoteId,
+      'my_role': myRole,
+      'share_default_role': shareDefaultRole,
+      'is_shared': isShared ? 1 : 0,
     };
   }
 
@@ -126,6 +152,12 @@ class Note {
     bool? isVault,
     List<String>? tags,
     String? userId,
+    String? collabProjectId,
+    String? shareNoteId,
+    bool clearShareNoteId = false,
+    String? myRole,
+    String? shareDefaultRole,
+    bool? isShared,
   }) {
     return Note(
       id: id ?? this.id,
@@ -142,6 +174,11 @@ class Note {
       isVault: isVault ?? this.isVault,
       tags: tags ?? this.tags,
       userId: userId ?? this.userId,
+      collabProjectId: collabProjectId ?? this.collabProjectId,
+      shareNoteId: clearShareNoteId ? null : (shareNoteId ?? this.shareNoteId),
+      myRole: myRole ?? this.myRole,
+      shareDefaultRole: shareDefaultRole ?? this.shareDefaultRole,
+      isShared: isShared ?? this.isShared,
     );
   }
 }

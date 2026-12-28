@@ -15,6 +15,7 @@ import '../services/live_index_service.dart';
 import '../services/local_database_service.dart';
 import '../services/math_notes_parser.dart';
 import '../services/meeting_recorder_service.dart';
+import '../services/note_share_helper.dart';
 import '../services/smart_sync_scheduler.dart';
 import '../services/speech_service.dart';
 import '../services/sync_service.dart';
@@ -22,6 +23,7 @@ import '../services/wiki_link_parser.dart';
 import '../theme/m3e_tokens.dart';
 import '../widgets/ai_processing_overlay.dart';
 import '../widgets/app_snackbar.dart';
+import '../widgets/collab_admin_panel.dart';
 import '../widgets/inkveil_ai_mark.dart';
 import '../widgets/live_index_panel.dart';
 import '../widgets/m3e_loading_indicator.dart';
@@ -84,6 +86,12 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   bool _isSaving = false;
   bool _hasChanges = false;
   bool _isCompanionOpen = false;
+  bool _isAdminPanelOpen = false;
+  Timer? _presenceTimer;
+  Timer? _contributionDebounceTimer;
+  int _lastReportedCharCount = 0;
+  int _lastReportedWordCount = 0;
+  int _collabRefreshTick = 0;
   bool _isAiProcessing = false;
   bool _hasSavedOnce = false;
   bool _didMutateNote = false;
@@ -114,6 +122,11 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   bool _isPinned = false;
   bool _isVault = false;
   List<String> _tags = [];
+  String? _collabProjectId;
+  String? _shareNoteId;
+  String? _myRole;
+  String _shareDefaultRole = 'contributor';
+  bool _isShared = false;
 
   MathEvalResult? _liveMathResult;
   List<Note> _allNotes = [];
@@ -139,8 +152,14 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _isPinned = widget.note?.isPinned ?? false;
     _isVault = widget.note?.isVault ?? false;
     _tags = List<String>.from(widget.note?.tags ?? const []);
+    _collabProjectId = widget.note?.collabProjectId;
+    _shareNoteId = widget.note?.shareNoteId;
+    _myRole = widget.note?.myRole;
+    _shareDefaultRole = widget.note?.shareDefaultRole ?? 'contributor';
+    _isShared = widget.note?.isShared ?? false;
 
     _loadContent();
+    _initCollabPresenceIfNeeded();
     _loadLinksContext();
     _liveIndexService.attachNote(
       noteId: _noteId?.toString(),
@@ -276,6 +295,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   }
 
   void _onTextChanged() {
+    _scheduleContributionFlush();
     // Skip expensive per-chunk document scans while streaming dictation so the UI stays 60fps.
     if (!_isDictating) {
       if (_documentMayHaveTables && !_isNormalizingTables) {
@@ -363,7 +383,179 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       isVault: _isVault,
       tags: List<String>.from(_tags),
       userId: widget.note?.userId,
+      collabProjectId: _collabProjectId,
+      shareNoteId: _shareNoteId,
+      myRole: _myRole,
+      shareDefaultRole: _shareDefaultRole,
+      isShared: _isShared,
     );
+  }
+
+  Future<void> _openShareSheet() async {
+    if (_noteId == null) {
+      await _saveNote(isManual: true);
+    }
+    final snapshot = _buildNoteSnapshot() ??
+        Note(
+          id: _noteId,
+          title: _titleController.text.trim().isEmpty
+              ? 'Ghi chú chưa đặt tên'
+              : _titleController.text.trim(),
+          content: jsonEncode(_quillController.document.toDelta().toJson()),
+          createdAt: widget.note?.createdAt ?? DateTime.now().toUtc(),
+          updatedAt: DateTime.now().toUtc(),
+          password: _password,
+          passwordHash: _passwordHash,
+          isFavorite: widget.note?.isFavorite ?? false,
+          isPinned: _isPinned,
+          isVault: _isVault,
+          tags: List<String>.from(_tags),
+          userId: widget.note?.userId,
+          collabProjectId: _collabProjectId,
+          shareNoteId: _shareNoteId,
+          myRole: _myRole,
+          shareDefaultRole: _shareDefaultRole,
+          isShared: _isShared,
+        );
+    if (!mounted) return;
+    final updated = await NoteShareHelper.openShareSheetForNote(context, snapshot);
+    if (updated != null && mounted) {
+      setState(() {
+        _collabProjectId = updated.collabProjectId;
+        _shareNoteId = updated.shareNoteId;
+        _myRole = updated.myRole;
+        _shareDefaultRole = updated.shareDefaultRole;
+        _isShared = updated.isShared;
+        _didMutateNote = true;
+      });
+      _initCollabPresenceIfNeeded();
+    }
+  }
+
+  int _countWords(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return 0;
+    return trimmed.split(RegExp(r'\s+')).length;
+  }
+
+  void _initCollabPresenceIfNeeded() {
+    _presenceTimer?.cancel();
+    _contributionDebounceTimer?.cancel();
+    if (!_isShared || _collabProjectId == null || _collabProjectId!.isEmpty) {
+      return;
+    }
+    final plain = _quillController.document.toPlainText();
+    _lastReportedCharCount = plain.trim().length;
+    _lastReportedWordCount = _countWords(plain);
+    final pid = _collabProjectId!;
+    unawaited(NoteShareHelper.sendPresence(projectId: pid).catchError((_) {}));
+    _presenceTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+      if (!mounted || !_isShared || _collabProjectId == null) return;
+      unawaited(
+        NoteShareHelper.sendPresence(projectId: _collabProjectId!)
+            .catchError((_) {}),
+      );
+      _flushContributionDelta();
+    });
+  }
+
+  void _scheduleContributionFlush() {
+    if (!_isShared || _collabProjectId == null || _myRole == 'viewer') return;
+    _contributionDebounceTimer?.cancel();
+    _contributionDebounceTimer = Timer(
+      const Duration(milliseconds: 1200),
+      _flushContributionDelta,
+    );
+  }
+
+  void _flushContributionDelta() {
+    if (!_isShared || _collabProjectId == null || _myRole == 'viewer') return;
+    final plain = _quillController.document.toPlainText().trim();
+    final chars = plain.length;
+    final words = _countWords(plain);
+    final charsAdded = chars - _lastReportedCharCount;
+    final wordsAdded = words - _lastReportedWordCount;
+    if (charsAdded > 0 || wordsAdded > 0) {
+      _lastReportedCharCount = chars;
+      _lastReportedWordCount = words;
+      unawaited(
+        NoteShareHelper.reportContribution(
+          projectId: _collabProjectId!,
+          charsAdded: charsAdded > 0 ? charsAdded : 0,
+          wordsAdded: wordsAdded > 0 ? wordsAdded : 0,
+        ).then((_) {
+          if (mounted) {
+            setState(() => _collabRefreshTick++);
+          }
+        }).catchError((_) {}),
+      );
+    }
+  }
+
+  Future<void> _toggleAdminPanel() async {
+    if (_isVault || _isLocked) {
+      AppSnackBar.info(
+        context,
+        'Hãy tắt Vault hoặc gỡ khóa ghi chú trước khi chia sẻ.',
+      );
+      return;
+    }
+    if (_noteId == null) {
+      await _saveNote(isManual: true);
+    }
+    final baseNote = _buildNoteSnapshot() ??
+        Note(
+          id: _noteId,
+          title: _titleController.text.trim().isEmpty
+              ? 'Ghi chú chưa đặt tên'
+              : _titleController.text.trim(),
+          content: jsonEncode(_quillController.document.toDelta().toJson()),
+          createdAt: widget.note?.createdAt ?? DateTime.now().toUtc(),
+          updatedAt: DateTime.now().toUtc(),
+          password: _password,
+          passwordHash: _passwordHash,
+          isFavorite: widget.note?.isFavorite ?? false,
+          isPinned: _isPinned,
+          isVault: _isVault,
+          tags: List<String>.from(_tags),
+          userId: widget.note?.userId,
+          collabProjectId: _collabProjectId,
+          shareNoteId: _shareNoteId,
+          myRole: _myRole,
+          shareDefaultRole: _shareDefaultRole,
+          isShared: _isShared,
+        );
+    final pid = NoteShareHelper.ensureProjectId(baseNote);
+    if (_collabProjectId != pid) {
+      setState(() => _collabProjectId = pid);
+    }
+    if (!mounted) return;
+    final isWide = MediaQuery.of(context).size.width >= 900;
+    if (isWide) {
+      setState(() {
+        _isAdminPanelOpen = !_isAdminPanelOpen;
+        if (_isAdminPanelOpen) _isCompanionOpen = false;
+      });
+    } else {
+      CollabAdminPanel.showAsSheet(
+        context,
+        projectId: pid,
+        isOwner: _myRole == null || _myRole == 'owner',
+        note: baseNote.copyWith(collabProjectId: pid),
+        onNoteMetaChanged: (updated) {
+          if (!mounted) return;
+          setState(() {
+            _collabProjectId = updated.collabProjectId;
+            _shareNoteId = updated.shareNoteId;
+            _myRole = updated.myRole;
+            _shareDefaultRole = updated.shareDefaultRole;
+            _isShared = updated.isShared;
+            _didMutateNote = true;
+          });
+          _initCollabPresenceIfNeeded();
+        },
+      );
+    }
   }
 
   Future<void> _flushAndSaveOnExit() async {
@@ -715,6 +907,17 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _mathDebounceTimer?.cancel();
     _duplicateDebounceTimer?.cancel();
     _liveIndexDebounceTimer?.cancel();
+    _presenceTimer?.cancel();
+    _contributionDebounceTimer?.cancel();
+    if (_isShared && _collabProjectId != null) {
+      _flushContributionDelta();
+      unawaited(
+        NoteShareHelper.sendPresence(
+          projectId: _collabProjectId!,
+          clear: true,
+        ).catchError((_) {}),
+      );
+    }
     _saveStatus.dispose();
     _speechService.cancel();
     _flushAndSyncOnExit();
@@ -1190,11 +1393,32 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                     );
                   }
                   if (status.hasSavedOnce) {
+                    final shareLabel = _isShared
+                        ? (_myRole == 'viewer'
+                            ? ' • Chỉ xem'
+                            : _myRole == 'proposer'
+                                ? ' • Gợi ý sửa'
+                                : ' • Đang chia sẻ')
+                        : '';
                     return Text(
-                      'Đã tự lưu',
+                      'Đã tự lưu$shareLabel',
                       style: TextStyle(
                         fontSize: 11,
                         color: M3ETokens.vaultSafeEmerald,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    );
+                  }
+                  if (_isShared) {
+                    return Text(
+                      _myRole == 'viewer'
+                          ? 'Đang chia sẻ • Chỉ xem'
+                          : _myRole == 'proposer'
+                              ? 'Đang chia sẻ • Gợi ý sửa'
+                              : 'Đang chia sẻ',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colorScheme.primary,
                         fontWeight: FontWeight.w500,
                       ),
                     );
@@ -1205,6 +1429,17 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Cộng tác',
+            icon: Icon(
+              _isShared ? Icons.group_rounded : Icons.share_outlined,
+              size: 21,
+              color: (_isAdminPanelOpen || _isShared)
+                  ? colorScheme.primary
+                  : colorScheme.onSurfaceVariant,
+            ),
+            onPressed: _toggleAdminPanel,
+          ),
           _isDictating
               ? IconButton.filledTonal(
                   tooltip: 'Dừng & chèn chữ',
@@ -1240,7 +1475,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                     onPressed: () {
                       final isWide = MediaQuery.of(context).size.width >= 900;
                       if (isWide) {
-                        setState(() => _isCompanionOpen = !_isCompanionOpen);
+                        setState(() {
+                          _isCompanionOpen = !_isCompanionOpen;
+                          if (_isCompanionOpen) _isAdminPanelOpen = false;
+                        });
                       } else {
                         _openMobileAiChatSheet();
                       }
@@ -1255,7 +1493,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                     onPressed: () {
                       final isWide = MediaQuery.of(context).size.width >= 900;
                       if (isWide) {
-                        setState(() => _isCompanionOpen = !_isCompanionOpen);
+                        setState(() {
+                          _isCompanionOpen = !_isCompanionOpen;
+                          if (_isCompanionOpen) _isAdminPanelOpen = false;
+                        });
                       } else {
                         _openMobileAiChatSheet();
                       }
@@ -1479,7 +1720,6 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                           ),
                         if (_liveMathResult != null) _buildMathBanner(colorScheme),
                         _buildMeetingBanner(colorScheme),
-                        if (_isCompanionOpen) _buildActionRibbon(colorScheme),
                         Expanded(
                           key: _editorAreaKey,
                           child: Listener(
@@ -1595,16 +1835,67 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               ],
             ),
           ),
-          if (isWide && _isCompanionOpen && !_aiBlocked)
+          if (isWide && ((_isCompanionOpen && !_aiBlocked) || (_isAdminPanelOpen && _collabProjectId != null)))
             RepaintBoundary(
               child: SizedBox(
                 width: 340,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: colorScheme.surfaceContainerLow,
-                  border: Border(left: BorderSide(color: colorScheme.outlineVariant.withValues(alpha: 0.3))),
-                ),
-                child: Column(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 140),
+                  switchInCurve: Curves.easeOut,
+                  switchOutCurve: Curves.easeIn,
+                  child: (_isAdminPanelOpen && _collabProjectId != null)
+                      ? KeyedSubtree(
+                          key: const ValueKey('panel_collab'),
+                          child: CollabAdminPanel(
+                            projectId: _collabProjectId!,
+                            isOwner: _myRole == null || _myRole == 'owner',
+                            refreshTick: _collabRefreshTick,
+                            note: _buildNoteSnapshot()?.copyWith(
+                                  collabProjectId: _collabProjectId,
+                                ) ??
+                                Note(
+                                  id: _noteId,
+                                  title: _titleController.text.trim(),
+                                  content: jsonEncode(
+                                    _quillController.document.toDelta().toJson(),
+                                  ),
+                                  createdAt: widget.note?.createdAt ??
+                                      DateTime.now().toUtc(),
+                                  updatedAt: DateTime.now().toUtc(),
+                                  collabProjectId: _collabProjectId,
+                                  shareNoteId: _shareNoteId,
+                                  myRole: _myRole,
+                                  shareDefaultRole: _shareDefaultRole,
+                                  isShared: _isShared,
+                                ),
+                            onNoteMetaChanged: (updated) {
+                              if (!mounted) return;
+                              setState(() {
+                                _collabProjectId = updated.collabProjectId;
+                                _shareNoteId = updated.shareNoteId;
+                                _myRole = updated.myRole;
+                                _shareDefaultRole = updated.shareDefaultRole;
+                                _isShared = updated.isShared;
+                                _didMutateNote = true;
+                              });
+                              _initCollabPresenceIfNeeded();
+                            },
+                            onClose: () =>
+                                setState(() => _isAdminPanelOpen = false),
+                          ),
+                        )
+                      : Container(
+                          key: const ValueKey('panel_ai'),
+                          decoration: BoxDecoration(
+                            color: colorScheme.surfaceContainerLow,
+                            border: Border(
+                              left: BorderSide(
+                                color: colorScheme.outlineVariant
+                                    .withValues(alpha: 0.3),
+                              ),
+                            ),
+                          ),
+                          child: Column(
                   children: [
                     Padding(
                       padding: const EdgeInsets.fromLTRB(14, 10, 6, 8),
@@ -1681,8 +1972,9 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                   ],
                 ),
               ),
+              ),
+              ),
             ),
-          ),
         ],
       ),
       ),

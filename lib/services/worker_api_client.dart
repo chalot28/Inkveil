@@ -109,6 +109,8 @@ class WorkerApiClient {
         return await http.post(uri, headers: headers, body: bodyBytes).timeout(const Duration(seconds: 30));
       case 'PUT':
         return await http.put(uri, headers: headers, body: bodyBytes).timeout(const Duration(seconds: 30));
+      case 'PATCH':
+        return await http.patch(uri, headers: headers, body: bodyBytes).timeout(const Duration(seconds: 30));
       case 'DELETE':
         return await http.delete(uri, headers: headers).timeout(const Duration(seconds: 20));
       default:

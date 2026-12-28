@@ -22,6 +22,7 @@ import '../widgets/app_snackbar.dart';
 import '../widgets/inkveil_ai_mark.dart';
 import '../widgets/m3e_loading_indicator.dart';
 import '../widgets/rich_text_preview.dart';
+import '../services/note_share_helper.dart';
 import 'knowledge_graph_screen.dart';
 import 'quill_editor_screen.dart';
 import 'sketch_canvas_screen.dart';
@@ -648,7 +649,24 @@ class _NoteListScreenState extends State<NoteListScreen> {
                   setState(() => _searchQuery = '');
                 },
               )
-            else
+            else ...[
+              IconButton(
+                tooltip: 'Nhập mã ghi chú chia sẻ',
+                icon: Icon(
+                  Icons.group_add_outlined,
+                  size: 21,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                onPressed: () async {
+                  final joined = await NoteShareHelper.openJoinSheetAndSaveNote(context);
+                  if (joined != null && mounted) {
+                    await _loadNotesAndSync();
+                    if (mounted) _navigateToEditor(note: joined);
+                  }
+                },
+              ),
               IconButton.filledTonal(
                 tooltip: 'Hỏi trợ lý AI',
                 style: IconButton.styleFrom(
@@ -665,6 +683,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
                 ),
                 onPressed: widget.onAskAi,
               ),
+            ],
           ],
         ),
       ),
@@ -675,6 +694,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
     final chips = <({String label, SmartFilter filter})>[
       (label: 'Tất cả', filter: SmartFilter.all),
       (label: 'Đã ghim', filter: SmartFilter.pinned),
+      (label: 'Được chia sẻ', filter: SmartFilter.shared),
       (label: 'Liên kết', filter: SmartFilter.hasLinks),
       ...tags.take(8).map((t) => (label: '#$t', filter: SmartFilter.byTag(t))),
     ];
@@ -815,6 +835,10 @@ class _NoteListScreenState extends State<NoteListScreen> {
                       const Icon(Icons.lock, size: 16, color: M3ETokens.vaultSafeEmerald),
                       const SizedBox(width: 6),
                     ],
+                    if (note.isShared) ...[
+                      Icon(Icons.group_rounded, size: 16, color: colorScheme.primary),
+                      const SizedBox(width: 6),
+                    ],
                     Expanded(
                       child: Text(
                         note.title.isEmpty ? 'Không có tiêu đề' : note.title,
@@ -843,14 +867,26 @@ class _NoteListScreenState extends State<NoteListScreen> {
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(18),
                       ),
-                      onSelected: (value) {
-                        if (value == 'favorite') {
+                      onSelected: (value) async {
+                        if (value == 'share') {
+                          final updated = await NoteShareHelper.openShareSheetForNote(context, note);
+                          if (updated != null && mounted) _loadNotesAndSync();
+                        } else if (value == 'favorite') {
                           _toggleFavorite(note);
                         } else if (value == 'delete') {
                           _deleteNote(note);
                         }
                       },
                       itemBuilder: (_) => [
+                        const PopupMenuItem(
+                          value: 'share',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.share_outlined, size: 20),
+                            title: Text('Chia sẻ & phân quyền'),
+                          ),
+                        ),
                         PopupMenuItem(
                           value: 'favorite',
                           child: ListTile(
@@ -958,6 +994,15 @@ class _NoteListScreenState extends State<NoteListScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              ListTile(
+                leading: const Icon(Icons.share_outlined),
+                title: const Text('Chia sẻ & phân quyền'),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  final updated = await NoteShareHelper.openShareSheetForNote(context, note);
+                  if (updated != null && mounted) _loadNotesAndSync();
+                },
+              ),
               ListTile(
                 leading: Icon(note.isFavorite ? Icons.star_border : Icons.star),
                 title: Text(note.isFavorite ? 'Bỏ yêu thích' : 'Thêm yêu thích'),
