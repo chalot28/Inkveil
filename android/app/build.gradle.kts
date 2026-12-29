@@ -64,11 +64,23 @@ android {
 
     buildTypes {
         release {
+            val requireReleaseSigning =
+                project.findProperty("requireReleaseSigning")?.toString()?.toBoolean() == true
+            if (requireReleaseSigning && !hasReleaseSigning) {
+                throw GradleException(
+                    "Android release signing is required but missing. " +
+                        "Configure android/key.properties or ANDROID_KEYSTORE_* env vars."
+                )
+            }
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
-                // Local dev fallback only. Set key.properties or ANDROID_KEYSTORE_* env vars for CI releases
+                // Local dev fallback only. Set key.properties or ANDROID_KEYSTORE_* env vars for releases
                 // so Android allows seamless in-place APK upgrades across versions.
+                logger.warn(
+                    "Inkveil: release build is using DEBUG signing! " +
+                        "In-place APK updates will fail across different machines/CI runs."
+                )
                 signingConfigs.getByName("debug")
             }
         }

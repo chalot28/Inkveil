@@ -135,17 +135,20 @@ jobs:
           flutter pub get
           mkdir -p assets && touch assets/.env
 
-      - name: Configure Android release keystore (if secret present)
+      - name: Configure Android release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
-            echo "ANDROID_KEYSTORE_PATH=$PWD/android/app/release.keystore" >> "$GITHUB_ENV"
-            echo "Release keystore decoded."
-          else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; APK will use debug signing (in-place upgrades across CI builds will fail until configured)."
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Missing Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Refusing to publish a debug-signed APK that breaks in-place upgrades."
+            exit 1
           fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+          echo "ANDROID_KEYSTORE_PATH=$PWD/android/app/release.keystore" >> "$GITHUB_ENV"
+          echo "Release keystore decoded."
 
       - name: Build Android APK & App Bundle
         env:
@@ -166,6 +169,7 @@ jobs:
           if [ -n "$SYNC_WORKER_URL" ]; then
             DART_DEFINES="$DART_DEFINES --dart-define=SYNC_WORKER_URL=$SYNC_WORKER_URL"
           fi
+          flutter build apk --release --split-per-abi --build-number="$BUILD_NUM" $DART_DEFINES
           flutter build apk --release --build-number="$BUILD_NUM" $DART_DEFINES
           flutter build appbundle --release --build-number="$BUILD_NUM" $DART_DEFINES
 
@@ -174,6 +178,12 @@ jobs:
           VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
           mkdir -p dist/android
           cp build/app/outputs/flutter-apk/app-release.apk "dist/android/Inkveil-${VER}-android.apk"
+          if [ -f build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ]; then
+            cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/android/Inkveil-${VER}-android-arm64-v8a.apk"
+          fi
+          if [ -f build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk ]; then
+            cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/android/Inkveil-${VER}-android-armeabi-v7a.apk"
+          fi
           cp build/app/outputs/bundle/release/app-release.aab "dist/android/Inkveil-${VER}-android.aab"
           python3 -c "
           import zipfile, sys
@@ -489,7 +499,9 @@ jobs:
           CLEAN_VER="${VER#v}"
           mkdir -p release_files
           find artifacts -type f ! -name '*.sha256' ! -name '*.wixpdb' -exec cp {} release_files/ \;
-          grep -v '\.wixpdb$' artifacts/*/*.sha256 > release_files/SHA256SUMS.txt
+          # Use -h (--no-filename) and strip CR so SHA256SUMS.txt always contains
+          # clean "<64-hex>  <filename>" lines with no grep path prefix.
+          grep -hv '\.wixpdb$' artifacts/*/*.sha256 | tr -d '\r' > release_files/SHA256SUMS.txt
 
           # Generate WinSparkle appcast.xml for native Windows auto_updater
           WIN_EXE="release_files/Inkveil-${VER}-windows-x64-setup.exe"

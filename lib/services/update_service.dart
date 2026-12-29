@@ -344,7 +344,10 @@ class UpdateService {
     for (final rawLine in content.split(RegExp(r'\r?\n'))) {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
-      final match = RegExp(r'^([a-fA-F0-9]{64})\s+\*?(.+)$').firstMatch(line);
+      // Match standard "<sha256>  <file>" as well as grep-prefixed
+      // "path/to/file.sha256:<sha256>  <file>" lines.
+      final match =
+          RegExp(r'^(?:[^:\s]+:)?([a-fA-F0-9]{64})\s+\*?(.+)$').firstMatch(line);
       if (match == null) continue;
       final hash = match.group(1)!.toLowerCase();
       final name = p.basename(match.group(2)!.trim()).toLowerCase();

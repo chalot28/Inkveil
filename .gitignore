@@ -56,6 +56,9 @@ assets/.env
 *.jks
 *.keystore
 key.properties
+ANDROID_RELEASE_SECRETS.txt
+*_SECRETS.txt
+*.keystore.b64
 android/app/google-services.json
 ios/Runner/GoogleService-Info.plist
 

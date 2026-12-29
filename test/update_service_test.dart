@@ -56,6 +56,41 @@ $hashB *Inkveil-v1.5.0-linux-amd64.deb
       expect(UpdateService.parseSha256Sums(sums, 'Inkveil-v1.5.0-linux-amd64.deb'), hashB.toLowerCase());
       expect(UpdateService.parseSha256Sums(sums, 'missing.exe'), isNull);
     });
+
+    test('parses grep-prefixed SHA256SUMS.txt lines safely', () {
+      final hashAndroid = 'd' * 64;
+      final hashLinux = 'e' * 64;
+      final sums = '''
+artifacts/release-android/android.sha256:$hashAndroid  Inkveil-v1.4.3.0-android.apk
+artifacts/release-linux/linux.sha256:$hashLinux  Inkveil-v1.4.3.0-linux-amd64.deb
+''';
+      expect(
+        UpdateService.parseSha256Sums(sums, 'Inkveil-v1.4.3.0-android.apk'),
+        hashAndroid,
+      );
+      expect(
+        UpdateService.parseSha256Sums(sums, 'Inkveil-v1.4.3.0-linux-amd64.deb'),
+        hashLinux,
+      );
+    });
+
+    test('prefers ABI-specific APK when available on Android', () {
+      final abiAssets = [
+        {'name': 'Inkveil-v1.5.0-android.apk', 'browser_download_url': 'https://x/universal.apk'},
+        {'name': 'Inkveil-v1.5.0-android-arm64-v8a.apk', 'browser_download_url': 'https://x/arm64.apk'},
+        {'name': 'Inkveil-v1.5.0-android-armeabi-v7a.apk', 'browser_download_url': 'https://x/armv7.apk'},
+      ];
+      expect(
+        UpdateService.selectAssetForPlatform(
+          abiAssets,
+          isAndroid: true,
+          isWindows: false,
+          isLinux: false,
+          preferredAbi: 'arm64-v8a',
+        )?['name'],
+        'Inkveil-v1.5.0-android-arm64-v8a.apk',
+      );
+    });
   });
 
   group('UpdateService.parseLatestReleaseJson', () {
