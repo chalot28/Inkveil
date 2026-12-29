@@ -384,11 +384,12 @@ jobs:
         run: |
           VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
           SNAP_VER="${VER#v}"
-          snapcraft pack --destructive-mode
+          sudo snapcraft pack --destructive-mode
           mkdir -p dist/snap
           SNAP_FILE=$(ls -1 inkveil_*.snap | head -n1)
           test -n "$SNAP_FILE"
-          mv "$SNAP_FILE" "dist/snap/Inkveil-${VER}-linux-amd64.snap"
+          sudo mv "$SNAP_FILE" "dist/snap/Inkveil-${VER}-linux-amd64.snap"
+          sudo chown -R "$(id -u):$(id -g)" dist/snap
           cd dist/snap
           sha256sum * > snap.sha256
           ls -lh
@@ -417,6 +418,163 @@ jobs:
           fi
           echo "Uploading ${SNAP_PATH} to Snap Store channel: ${CHANNEL}"
           snapcraft upload --release="$CHANNEL" "$SNAP_PATH"
+
+  # Build 2c: Signed APT Repository (GitHub Pages: gh-pages)
+  publish-apt-repo:
+    name: Publish APT Repo (GitHub Pages)
+    needs: [verify-hygiene-and-analyze, build-linux-release]
+    runs-on: ubuntu-24.04
+    if: "!contains(needs.verify-hygiene-and-analyze.outputs.version, '-')"
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Check GPG signing secret
+        id: check_gpg
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "::warning::APT_GPG_PRIVATE_KEY secret is not configured. Skipping APT repository publish."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Linux release artifact
+        if: steps.check_gpg.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: linux_artifact
+
+      - name: Install apt-utils & gnupg
+        if: steps.check_gpg.outputs.enabled == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg
+
+      - name: Import GPG private key
+        if: steps.check_gpg.outputs.enabled == 'true'
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          echo "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          KEY_FPR=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
+          test -n "$KEY_FPR"
+          echo "GPG_KEY_FPR=$KEY_FPR" >> "$GITHUB_ENV"
+          echo "Imported GPG key: $KEY_FPR"
+
+      - name: Checkout or initialize gh-pages branch
+        if: steps.check_gpg.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          rm -rf gh_pages
+          if git ls-remote --exit-code --heads "$REPO_URL" gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "$REPO_URL" gh_pages
+          else
+            mkdir -p gh_pages
+            git -C gh_pages init -b gh-pages
+            git -C gh_pages remote add origin "$REPO_URL"
+          fi
+
+      - name: Update APT pool, metadata & GPG signatures
+        if: steps.check_gpg.outputs.enabled == 'true'
+        env:
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
+          DEB_VER="${VER#v}"
+          POOL_DIR="gh_pages/apt/pool/main/i/inkveil"
+          BIN_DIR="gh_pages/apt/dists/stable/main/binary-amd64"
+          DIST_DIR="gh_pages/apt/dists/stable"
+
+          mkdir -p "$POOL_DIR" "$BIN_DIR"
+          cp "linux_artifact/Inkveil-${VER}-linux-amd64.deb" "${POOL_DIR}/inkveil_${DEB_VER}_amd64.deb"
+
+          # Keep the latest 3 .deb versions to avoid bloating gh-pages
+          cd "$POOL_DIR"
+          ls -1t inkveil_*_amd64.deb | tail -n +4 | xargs -r rm -f
+          cd "$GITHUB_WORKSPACE"
+
+          # Export binary GPG keyring directly (no gpg --dearmor required for users)
+          gpg --batch --yes --export "$GPG_KEY_FPR" > gh_pages/inkveil.gpg
+
+          # Generate Packages & Packages.gz
+          cd gh_pages/apt
+          apt-ftparchive packages pool/main > dists/stable/main/binary-amd64/Packages
+          gzip -k -f -9 dists/stable/main/binary-amd64/Packages
+
+          # Generate Release
+          cat > apt-ftparchive.conf <<'EOF'
+          APT::FTPArchive::Release {
+            Origin "Inkveil";
+            Label "Inkveil";
+            Suite "stable";
+            Codename "stable";
+            Architectures "amd64";
+            Components "main";
+            Description "Official Inkveil APT repository";
+          };
+          EOF
+          apt-ftparchive -c apt-ftparchive.conf release dists/stable > dists/stable/Release
+          rm -f apt-ftparchive.conf
+
+          # Sign InRelease & Release.gpg
+          PASSPHRASE_ARGS=()
+          if [ -n "$APT_GPG_PASSPHRASE" ]; then
+            PASSPHRASE_ARGS=(--pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE")
+          fi
+          gpg --batch --yes --default-key "$GPG_KEY_FPR" "${PASSPHRASE_ARGS[@]}" \
+            --clearsign -o dists/stable/InRelease dists/stable/Release
+          gpg --batch --yes --default-key "$GPG_KEY_FPR" "${PASSPHRASE_ARGS[@]}" \
+            -abs -o dists/stable/Release.gpg dists/stable/Release
+          cd "$GITHUB_WORKSPACE"
+
+          # Minimal landing page for GitHub Pages URL
+          OWNER="$(echo '${{ github.repository }}' | cut -d/ -f1 | tr '[:upper:]' '[:lower:]')"
+          REPO="$(echo '${{ github.repository }}' | cut -d/ -f2)"
+          PAGES_URL="https://${OWNER}.github.io/${REPO}"
+          cat > gh_pages/index.html <<EOF
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <title>Inkveil APT Repository</title>
+            <style>
+              body { font-family: system-ui, sans-serif; background: #0D0F14; color: #F1F5F9; max-width: 720px; margin: 4rem auto; padding: 0 1.5rem; }
+              pre { background: #161A23; padding: 1rem; border-radius: 12px; overflow-x: auto; border: 1px solid rgba(241,245,249,.1); }
+              a { color: #8B5CF6; }
+            </style>
+          </head>
+          <body>
+            <h1>Inkveil APT Repository</h1>
+            <p>Install and automatically update Inkveil on Debian / Ubuntu / Linux Mint:</p>
+            <pre>curl -fsSL ${PAGES_URL}/inkveil.gpg | sudo tee /usr/share/keyrings/inkveil.gpg &gt; /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/inkveil.gpg arch=amd64] ${PAGES_URL}/apt stable main" | sudo tee /etc/apt/sources.list.d/inkveil.list
+          sudo apt update &amp;&amp; sudo apt install inkveil</pre>
+            <p>Latest release: <strong>${VER}</strong> · <a href="https://github.com/${{ github.repository }}/releases">GitHub Releases</a></p>
+          </body>
+          </html>
+          EOF
+          touch gh_pages/.nojekyll
+
+      - name: Commit and push gh-pages
+        if: steps.check_gpg.outputs.enabled == 'true'
+        run: |
+          VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
+          cd gh_pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to APT repository."
+            exit 0
+          fi
+          git commit -m "apt: publish inkveil ${VER}"
+          git push origin gh-pages
 
   # Build 3: Windows x64 (Portable ZIP + Inno Setup Installer EXE)
   build-windows-release:
@@ -655,6 +813,13 @@ jobs:
             | **DEB** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.deb`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.deb) | Debian / Ubuntu (`sudo apt install ./Inkveil-*.deb`) |
             | **SNAP** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.snap`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.snap) | Ubuntu App Center / Snap Store (`sudo snap install --dangerous ./Inkveil-*.snap`) |
             | **TAR.GZ** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-x64.tar.gz`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-x64.tar.gz) | Portable archive |
+
+            #### Install via APT Repository (auto-update with `apt upgrade`)
+            ```bash
+            curl -fsSL https://chalot28.github.io/Inkveil/inkveil.gpg | sudo tee /usr/share/keyrings/inkveil.gpg > /dev/null
+            echo "deb [signed-by=/usr/share/keyrings/inkveil.gpg arch=amd64] https://chalot28.github.io/Inkveil/apt stable main" | sudo tee /etc/apt/sources.list.d/inkveil.list
+            sudo apt update && sudo apt install inkveil
+            ```
 
             ### Verify Checksums
             Compare downloaded files against [`SHA256SUMS.txt`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/SHA256SUMS.txt).
