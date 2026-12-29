@@ -267,15 +267,19 @@ class SyncService {
         final localDeleted = localNote.deletedAt;
         final serverDeleted = serverNote.deletedAt;
         
-        // Check if timestamp, deleted_at, title, and favorite are identical
+        // Check if metadata and content are genuinely identical
         if (localTime.isAtSameMomentAs(serverTime) &&
             _areDatesEqual(localDeleted, serverDeleted) &&
             localNote.title == serverNote.title &&
-            localNote.isFavorite == serverNote.isFavorite) {
+            localNote.content == serverNote.content &&
+            localNote.encryptedContent == serverNote.encryptedContent &&
+            localNote.isFavorite == serverNote.isFavorite &&
+            localNote.isPinned == serverNote.isPinned &&
+            _areTagsEqual(localNote.tags, serverNote.tags)) {
             // Completely identical - no sync needed
             unchanged.add(serverNote);
         } else {
-           // Different timestamp or different deleted_at - conflict
+           // Different timestamp, metadata, or content - conflict
            conflicts.add({
             'local': localNote,
             'server': serverNote,
@@ -308,6 +312,14 @@ class SyncService {
     if (date1 == null && date2 == null) return true;
     if (date1 == null || date2 == null) return false;
     return date1.isAtSameMomentAs(date2);
+  }
+
+  /// Helper method to compare two tag lists for order-independent equality.
+  bool _areTagsEqual(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    final setA = a.toSet();
+    final setB = b.toSet();
+    return setA.length == setB.length && setA.containsAll(setB);
   }
 
   /// Helper to sync single note to server

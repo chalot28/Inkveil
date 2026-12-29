@@ -707,12 +707,32 @@ class _InteractiveTableWidgetState extends State<_InteractiveTableWidget> {
     if (offset == null) return;
 
     final doc = widget.controller.document;
-    final found = doc.queryChild(offset).node;
-    if (found is! Embed) return;
+    // Document.queryChild(offset) returns the containing Line block, not the
+    // Embed leaf inside it. Resolve the actual Embed node first so flushes
+    // persist table edits and structure changes reliably.
+    Embed? found = _findAttachedTableEmbed(
+      doc,
+      tableId: _data.id.isNotEmpty ? _data.id : widget.tableId,
+      rawJson: widget.rawJson,
+    );
+    if (found == null) {
+      final queried = doc.queryChild(offset).node;
+      if (queried is Embed) {
+        found = queried;
+      } else if (queried is Line) {
+        final localOffset = offset - queried.documentOffset;
+        final leaf = queried.queryChild(localOffset, false).node;
+        if (leaf is Embed) found = leaf;
+      }
+    }
+    if (found == null) return;
     final isTable = found.value.type == TableBlockEmbed.tableType ||
         (found.value.type == BlockEmbed.customType &&
             _isTableCustomEmbed(found));
     if (!isTable) return;
+
+    final targetOffset =
+        found.parent != null ? found.documentOffset : offset;
 
     // Ensure the table persists its stable ID from the first flush onward.
     final persisted = next.id.isEmpty ? next.copyWithId(widget.tableId) : next;
@@ -722,7 +742,7 @@ class _InteractiveTableWidgetState extends State<_InteractiveTableWidget> {
     widget.controller.ignoreFocusOnTextChange = true;
     try {
       doc.replace(
-        offset,
+        targetOffset,
         1,
         TableBlockEmbed.fromData(persisted),
       );

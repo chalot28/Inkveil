@@ -1561,12 +1561,18 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       );
       final suggested = await _aiService.autoTagNote(draft);
       if (mounted && suggested.isNotEmpty) {
+        var addedAny = false;
         setState(() {
           for (final t in suggested) {
-            if (!_tags.contains(t)) _tags.add(t);
+            if (!_tags.contains(t)) {
+              _tags.add(t);
+              addedAny = true;
+            }
           }
-          _hasChanges = true;
         });
+        if (addedAny) {
+          _markDirty();
+        }
         AppSnackBar.success(context, 'AI đã gắn ${suggested.length} thẻ');
       }
     } finally {
