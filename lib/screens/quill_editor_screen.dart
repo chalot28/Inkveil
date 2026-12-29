@@ -9,6 +9,7 @@ import '../models/note.dart';
 import '../models/note_revision.dart';
 import '../models/note_template.dart';
 import '../services/ai_service.dart';
+import '../services/collab_backup_service.dart';
 import '../services/duplicate_detector.dart';
 import '../services/encryption_service.dart';
 import '../services/live_index_service.dart';
@@ -24,6 +25,8 @@ import '../theme/m3e_tokens.dart';
 import '../widgets/ai_processing_overlay.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/collab_admin_panel.dart';
+import '../widgets/collab_milestone_rail.dart';
+import '../widgets/inline_revision_diff_view.dart';
 import '../widgets/inkveil_ai_mark.dart';
 import '../widgets/live_index_panel.dart';
 import '../widgets/m3e_loading_indicator.dart';
@@ -92,6 +95,15 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
   int _lastReportedCharCount = 0;
   int _lastReportedWordCount = 0;
   int _collabRefreshTick = 0;
+  List<NoteRevision> _milestones = const [];
+  int? _previewRevisionIndex;
+  bool _showAllAuthorsDiff = false;
+  bool _backupBusy = false;
+  final CollabBackupService _backupService = CollabBackupService(
+    idleDelay: const Duration(seconds: 30),
+  );
+  String _lastBackupBaselineText = '';
+  int _lastBackupServerSeq = 0;
   bool _isAiProcessing = false;
   bool _hasSavedOnce = false;
   bool _didMutateNote = false;
@@ -296,6 +308,9 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
 
   void _onTextChanged() {
     _scheduleContributionFlush();
+    if (!_isDictating) {
+      _scheduleAutoBackup();
+    }
     // Skip expensive per-chunk document scans while streaming dictation so the UI stays 60fps.
     if (!_isDictating) {
       if (_documentMayHaveTables && !_isNormalizingTables) {
@@ -447,8 +462,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     final plain = _quillController.document.toPlainText();
     _lastReportedCharCount = plain.trim().length;
     _lastReportedWordCount = _countWords(plain);
+    _lastBackupBaselineText = plain;
     final pid = _collabProjectId!;
     unawaited(NoteShareHelper.sendPresence(projectId: pid).catchError((_) {}));
+    unawaited(_syncRemoteBackupHead(pid));
     _presenceTimer = Timer.periodic(const Duration(seconds: 25), (_) {
       if (!mounted || !_isShared || _collabProjectId == null) return;
       unawaited(
@@ -457,6 +474,167 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
       );
       _flushContributionDelta();
     });
+    unawaited(_refreshMilestones());
+  }
+
+  Future<List<NoteRevision>> _loadMergedMilestones() async {
+    final nid = _noteId;
+    if (nid == null) return const [];
+    final local = await _localDb.getNoteRevisions(nid);
+    final merged = List<NoteRevision>.from(local);
+
+    if (_isShared && _collabProjectId != null && _collabProjectId!.isNotEmpty) {
+      try {
+        final remote = await NoteShareHelper.fetchDecodedBackupRevisions(
+          noteId: nid,
+          projectId: _collabProjectId!,
+        );
+        if (remote.nextSeq > _lastBackupServerSeq) {
+          _lastBackupServerSeq = remote.nextSeq;
+        }
+        for (final r in remote.revisions) {
+          final isDup = merged.any(
+            (m) =>
+                m.label == r.label &&
+                (m.savedAt.difference(r.savedAt).inSeconds).abs() <= 5,
+          );
+          if (!isDup) {
+            merged.add(r);
+          }
+        }
+      } catch (_) {}
+    }
+
+    merged.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+    return merged;
+  }
+
+  Future<void> _refreshMilestones() async {
+    final nid = _noteId;
+    if (nid == null) return;
+    try {
+      final revs = await _loadMergedMilestones();
+      if (!mounted) return;
+      setState(() => _milestones = revs);
+    } catch (_) {}
+  }
+
+  Future<void> _syncRemoteBackupHead(String projectId) async {
+    try {
+      final res = await NoteShareHelper.listBackupCommits(
+        projectId: projectId,
+        afterSeq: _lastBackupServerSeq,
+      );
+      if (res.nextSeq > _lastBackupServerSeq) {
+        _lastBackupServerSeq = res.nextSeq;
+      }
+    } catch (_) {}
+  }
+
+  void _scheduleAutoBackup() {
+    if (_myRole == 'viewer' || _isVault) return;
+    final currentText = _quillController.document.toPlainText();
+    final baseline = _lastBackupBaselineText;
+    if (baseline.isEmpty && currentText.trim().isEmpty) return;
+    _backupService.recordEdit(
+      previousBaseline: baseline,
+      currentText: currentText,
+      onCommit: (baseText, nextText, shouldEmitKeyframe, startedAt, committedAt) async {
+        if (!mounted || nextText == baseText) return;
+        await _persistBackupMilestone(
+          baseText: baseText,
+          nextText: nextText,
+          label: 'Tự động sao lưu',
+          forceKeyframe: shouldEmitKeyframe || _lastBackupServerSeq == 0,
+          startedAt: startedAt,
+          committedAt: committedAt,
+        );
+      },
+    );
+  }
+
+  String get _currentAuthorLabel {
+    return 'Bạn';
+  }
+
+  Future<void> _persistBackupMilestone({
+    required String baseText,
+    required String nextText,
+    required String label,
+    required bool forceKeyframe,
+    required DateTime startedAt,
+    required DateTime committedAt,
+  }) async {
+    if (_noteId == null) {
+      await _saveNote(isManual: false);
+    }
+    final nid = _noteId;
+    if (nid == null) return;
+    final taggedLabel = label.contains('·')
+        ? label
+        : '$label · $_currentAuthorLabel';
+    final content = jsonEncode(_quillController.document.toDelta().toJson());
+    await _localDb.saveNoteRevision(
+      NoteRevision(
+        noteId: nid,
+        title: _titleController.text.trim(),
+        content: content,
+        label: taggedLabel,
+        savedAt: DateTime.now(),
+      ),
+    );
+    _lastBackupBaselineText = nextText;
+    await _refreshMilestones();
+
+    if (_isShared &&
+        _collabProjectId != null &&
+        _collabProjectId!.isNotEmpty &&
+        _myRole != 'viewer') {
+      try {
+        final pushed = await NoteShareHelper.pushBackupCommit(
+          projectId: _collabProjectId!,
+          previousText: baseText,
+          currentText: nextText,
+          forceKeyframe: forceKeyframe,
+          parentSeq: _lastBackupServerSeq,
+          baseSeq: _lastBackupServerSeq,
+          startedAt: startedAt,
+          committedAt: committedAt,
+        );
+        if (pushed != null && pushed.serverSeq > _lastBackupServerSeq) {
+          _lastBackupServerSeq = pushed.serverSeq;
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _createManualBackupMilestone() async {
+    if (_backupBusy) return;
+    setState(() => _backupBusy = true);
+    try {
+      if (_noteId == null) {
+        await _saveNote(isManual: true);
+      }
+      final nid = _noteId;
+      if (nid == null) return;
+      final now = DateTime.now().toUtc();
+      final nextText = _quillController.document.toPlainText();
+      await _persistBackupMilestone(
+        baseText: _lastBackupBaselineText,
+        nextText: nextText,
+        label: 'Mốc sao lưu',
+        forceKeyframe: _lastBackupServerSeq == 0,
+        startedAt: now,
+        committedAt: now,
+      );
+      if (!mounted) return;
+      AppSnackBar.success(context, 'Đã tạo mốc sao lưu');
+    } catch (e) {
+      if (!mounted) return;
+      AppSnackBar.error(context, 'Không tạo được mốc sao lưu: $e');
+    } finally {
+      if (mounted) setState(() => _backupBusy = false);
+    }
   }
 
   void _scheduleContributionFlush() {
@@ -909,6 +1087,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     _liveIndexDebounceTimer?.cancel();
     _presenceTimer?.cancel();
     _contributionDebounceTimer?.cancel();
+    _backupService.dispose();
     if (_isShared && _collabProjectId != null) {
       _flushContributionDelta();
       unawaited(
@@ -963,6 +1142,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
           label: 'Trước khi lưu',
           savedAt: DateTime.now().toUtc(),
         ));
+        unawaited(_refreshMilestones());
       }
 
       final result = await _syncService.saveNote(
@@ -1041,60 +1221,134 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
     }
   }
 
-  Future<void> _openTimeMachine() async {
+  Future<void> _toggleInlineRevisionPreview(int index) async {
+    if (!_isEditing || _noteId == null) {
+      AppSnackBar.info(context, 'Hãy lưu ghi chú ít nhất 1 lần để có lịch sử phiên bản');
+      return;
+    }
+    if (!_showAllAuthorsDiff && _previewRevisionIndex == index) {
+      setState(() => _previewRevisionIndex = null);
+      return;
+    }
+    // Open instantly from in-memory milestones (0ms), then sync new server
+    // commits silently in the background via incremental `after_seq`.
+    if (_milestones.isNotEmpty) {
+      setState(() {
+        _showAllAuthorsDiff = false;
+        _previewRevisionIndex = index.clamp(0, _milestones.length - 1);
+      });
+      unawaited(_refreshMilestones());
+      return;
+    }
+    final local = await _localDb.getNoteRevisions(_noteId!);
+    if (!mounted) return;
+    if (local.isEmpty) {
+      unawaited(_refreshMilestones());
+      return;
+    }
+    setState(() {
+      _milestones = local;
+      _showAllAuthorsDiff = false;
+      _previewRevisionIndex = index.clamp(0, local.length - 1);
+    });
+    unawaited(_refreshMilestones());
+  }
+
+  Future<void> _toggleAllAuthorsDiffView() async {
+    if (!_isEditing || _noteId == null) {
+      AppSnackBar.info(context, 'Hãy lưu ghi chú ít nhất 1 lần để xem lịch sử chỉnh sửa');
+      return;
+    }
+    if (_showAllAuthorsDiff) {
+      setState(() => _showAllAuthorsDiff = false);
+      return;
+    }
+    // Open instantly from local/cached milestones, refresh server in background.
+    if (_milestones.isNotEmpty) {
+      setState(() {
+        _previewRevisionIndex = null;
+        _showAllAuthorsDiff = true;
+      });
+      unawaited(_refreshMilestones());
+      return;
+    }
+    final local = await _localDb.getNoteRevisions(_noteId!);
+    if (!mounted) return;
+    if (local.isEmpty) {
+      AppSnackBar.info(context, 'Chưa có mốc sao lưu nào để so sánh');
+      unawaited(_refreshMilestones());
+      return;
+    }
+    setState(() {
+      _milestones = local;
+      _previewRevisionIndex = null;
+      _showAllAuthorsDiff = true;
+    });
+    unawaited(_refreshMilestones());
+  }
+
+  void _restoreRevision(NoteRevision rev) {
+    final oldController = _quillController;
+    _docChangesSub?.cancel();
+    oldController.removeListener(_onSelectionChanged);
+
+    Document doc;
+    try {
+      final decoded = jsonDecode(rev.content);
+      doc = decoded is List
+          ? Document.fromJson(decoded)
+          : (Document()..insert(0, rev.content));
+    } catch (_) {
+      doc = Document()..insert(0, rev.content);
+    }
+
+    final newController = QuillController(
+      document: doc,
+      selection: const TextSelection.collapsed(offset: 0),
+    );
+    _documentMayHaveTables = rev.content.contains('"table"');
+
+    setState(() {
+      _titleController.text = rev.title;
+      _quillController = newController;
+      _hasChanges = true;
+      _previewRevisionIndex = null;
+    });
+    oldController.dispose();
+
+    _docChangesSub = _quillController.document.changes.listen((event) {
+      if (!_documentMayHaveTables) {
+        for (final op in event.change.toList()) {
+          if (op.data is Map && (op.data as Map).containsKey('table')) {
+            _documentMayHaveTables = true;
+            break;
+          }
+        }
+      }
+      _onTextChanged();
+    });
+    _quillController.addListener(_onSelectionChanged);
+    _markDirty();
+    AppSnackBar.success(context, 'Đã khôi phục phiên bản "${rev.label}"');
+  }
+
+  Future<void> _openTimeMachine({int initialIndex = 0}) async {
     if (!_isEditing || _noteId == null) {
       AppSnackBar.info(context, 'Hãy lưu ghi chú ít nhất 1 lần để có lịch sử phiên bản');
       return;
     }
     final revisions = await _localDb.getNoteRevisions(_noteId!);
     if (!mounted) return;
+    setState(() => _milestones = revisions);
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       builder: (ctx) => TimeMachineSheet(
         revisions: revisions,
+        initialIndex: initialIndex,
+        canRestore: _myRole == null || _myRole == 'owner',
         currentPlainText: _quillController.document.toPlainText(),
-        onRestore: (rev) {
-          final oldController = _quillController;
-          _docChangesSub?.cancel();
-          oldController.removeListener(_onSelectionChanged);
-
-          Document doc;
-          try {
-            final decoded = jsonDecode(rev.content);
-            doc = decoded is List ? Document.fromJson(decoded) : (Document()..insert(0, rev.content));
-          } catch (_) {
-            doc = Document()..insert(0, rev.content);
-          }
-
-          final newController = QuillController(
-            document: doc,
-            selection: const TextSelection.collapsed(offset: 0),
-          );
-          _documentMayHaveTables = rev.content.contains('"table"');
-
-          setState(() {
-            _titleController.text = rev.title;
-            _quillController = newController;
-            _hasChanges = true;
-          });
-          oldController.dispose();
-
-          _docChangesSub = _quillController.document.changes.listen((event) {
-            if (!_documentMayHaveTables) {
-              for (final op in event.change.toList()) {
-                if (op.data is Map && (op.data as Map).containsKey('table')) {
-                  _documentMayHaveTables = true;
-                  break;
-                }
-              }
-            }
-            _onTextChanged();
-          });
-          _quillController.addListener(_onSelectionChanged);
-          _markDirty();
-          AppSnackBar.success(context, 'Đã khôi phục phiên bản "${rev.label}"');
-        },
+        onRestore: _restoreRevision,
       ),
     );
   }
@@ -1341,24 +1595,6 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            ValueListenableBuilder<TextEditingValue>(
-              valueListenable: _titleController,
-              builder: (context, value, _) {
-                final title = value.text.trim();
-                return Text(
-                  title.isEmpty ? 'Ghi chú chưa đặt tên' : title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: title.isEmpty
-                        ? colorScheme.onSurfaceVariant
-                        : colorScheme.onSurface,
-                  ),
-                );
-              },
-            ),
             if (_isDictating)
               const Text(
                 '● Đang nghe...',
@@ -1403,8 +1639,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                     return Text(
                       'Đã tự lưu$shareLabel',
                       style: TextStyle(
-                        fontSize: 11,
-                        color: M3ETokens.vaultSafeEmerald,
+                        fontSize: 12,
+                        color: colorScheme.onSurfaceVariant,
                         fontWeight: FontWeight.w500,
                       ),
                     );
@@ -1434,7 +1670,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
             icon: Icon(
               _isShared ? Icons.group_rounded : Icons.share_outlined,
               size: 21,
-              color: (_isAdminPanelOpen || _isShared)
+              color: ((isWide && _isAdminPanelOpen) || _isShared)
                   ? colorScheme.primary
                   : colorScheme.onSurfaceVariant,
             ),
@@ -1535,6 +1771,10 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                   _autoTagWithAi();
                 case 'history':
                   _openTimeMachine();
+                case 'backup_now':
+                  _createManualBackupMilestone();
+                case 'all_authors':
+                  _toggleAllAuthorsDiffView();
                 case 'sketch':
                   _openSketchCanvas();
                 case 'table':
@@ -1594,14 +1834,40 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 value: 'history',
                 child: ListTile(
                   dense: true,
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.history),
                   title: Text('Time Machine (Lịch sử)'),
                 ),
               ),
+              if (!isWide && _noteId != null && _isShared) ...[
+                const PopupMenuItem(
+                  value: 'all_authors',
+                  child: ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.difference_outlined),
+                    title: Text('Lịch sử theo tác giả'),
+                  ),
+                ),
+                const PopupMenuItem(
+                  value: 'backup_now',
+                  child: ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.bookmark_add_outlined),
+                    title: Text('Tạo mốc sao lưu'),
+                  ),
+                ),
+              ],
               const PopupMenuItem(
                 value: 'table',
                 child: ListTile(
                   dense: true,
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.table_chart_outlined),
                   title: Text('Chèn bảng'),
                 ),
@@ -1610,6 +1876,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 value: 'sketch',
                 child: ListTile(
                   dense: true,
+                  visualDensity: VisualDensity.compact,
+                  contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.draw_outlined),
                   title: Text('Phác thảo vẽ tay'),
                 ),
@@ -1637,7 +1905,7 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                 LayoutBuilder(
                   builder: (context, constraints) {
                     final sidePad =
-                        ((constraints.maxWidth - 760) / 2).clamp(20.0, double.infinity);
+                        ((constraints.maxWidth - 960) / 2).clamp(24.0, 96.0);
                     return Column(
                       children: [
                         if (_aiBlocked)
@@ -1722,7 +1990,42 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                         _buildMeetingBanner(colorScheme),
                         Expanded(
                           key: _editorAreaKey,
-                          child: Listener(
+                          child: (_showAllAuthorsDiff ||
+                                  (_previewRevisionIndex != null &&
+                                      _previewRevisionIndex! < _milestones.length))
+                              ? Padding(
+                                  padding: EdgeInsets.fromLTRB(
+                                    sidePad,
+                                    8,
+                                    sidePad,
+                                    16,
+                                  ),
+                                  child: InlineRevisionDiffView(
+                                    showAllAuthors: _showAllAuthorsDiff,
+                                    allRevisions: _milestones,
+                                    revision: (!_showAllAuthorsDiff &&
+                                            _previewRevisionIndex != null &&
+                                            _previewRevisionIndex! < _milestones.length)
+                                        ? _milestones[_previewRevisionIndex!]
+                                        : null,
+                                    currentPlainText:
+                                        _quillController.document.toPlainText(),
+                                    canRestore:
+                                        _myRole == null || _myRole == 'owner',
+                                    onRestore: (!_showAllAuthorsDiff &&
+                                            _previewRevisionIndex != null &&
+                                            _previewRevisionIndex! < _milestones.length)
+                                        ? () => _restoreRevision(
+                                              _milestones[_previewRevisionIndex!],
+                                            )
+                                        : null,
+                                    onClose: () => setState(() {
+                                      _previewRevisionIndex = null;
+                                      _showAllAuthorsDiff = false;
+                                    }),
+                                  ),
+                                )
+                              : Listener(
                             onPointerDown: (e) {
                               _pointerDownPos = e.position;
                               _pointerDownButtons = e.buttons;
@@ -1818,7 +2121,8 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
                   },
                 ),
                 // M3 Expressive floating formatting pill dock at bottom
-                AnimatedPositioned(
+                if (_previewRevisionIndex == null && !_showAllAuthorsDiff)
+                  AnimatedPositioned(
                   duration: M3ETokens.springDuration,
                   curve: M3ETokens.springCurve,
                   left: 14,
@@ -1974,6 +2278,16 @@ class _QuillEditorScreenState extends State<QuillEditorScreen> {
               ),
               ),
               ),
+            ),
+          if (isWide && _noteId != null && _isShared)
+            CollabMilestoneRail(
+              revisions: _milestones,
+              selectedIndex: _showAllAuthorsDiff ? null : _previewRevisionIndex,
+              showingAllAuthors: _showAllAuthorsDiff,
+              busy: _backupBusy,
+              onCreateBackup: _createManualBackupMilestone,
+              onShowAllAuthors: _toggleAllAuthorsDiffView,
+              onSelectRevision: _toggleInlineRevisionPreview,
             ),
         ],
       ),

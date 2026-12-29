@@ -146,73 +146,240 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
 
   Widget _buildDesktopLayout(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    return Scaffold(
-      body: Row(
-        children: [
-          NavigationRail(
-            extended: _isRailExtended,
-            backgroundColor: colorScheme.surfaceContainerLow,
-            selectedIndex: _selectedIndex,
-            onDestinationSelected: _onItemTapped,
-            leading: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: IconButton(
-                tooltip: _isRailExtended ? 'Thu gọn' : 'Mở rộng',
-                icon: Icon(_isRailExtended ? Icons.menu_open : Icons.menu),
-                onPressed: () => setState(() => _isRailExtended = !_isRailExtended),
-              ),
-            ),
-            destinations: [
-              const NavigationRailDestination(
-                icon: Icon(Icons.note_outlined),
-                selectedIcon: Icon(Icons.note),
-                label: Text('Ghi chú'),
-              ),
-              const NavigationRailDestination(
-                icon: Icon(Icons.star_outline),
-                selectedIcon: Icon(Icons.star),
-                label: Text('Yêu thích'),
-              ),
-              NavigationRailDestination(
-                icon: InkveilAiMark(
-                  size: 28,
-                  color: colorScheme.onSurfaceVariant,
-                ),
-                selectedIcon: InkveilAiMark(
-                  size: 29,
-                  color: colorScheme.onSecondaryContainer,
-                ),
-                label: const Text('Trợ lý'),
-              ),
-              const NavigationRailDestination(
-                icon: Icon(Icons.shield_outlined),
-                selectedIcon: Icon(Icons.shield, color: M3ETokens.vaultSafeEmerald),
-                label: Text('Veil Keep'),
-              ),
-              const NavigationRailDestination(
-                icon: Icon(Icons.settings_outlined),
-                selectedIcon: Icon(Icons.settings),
-                label: Text('Cài đặt'),
-              ),
-              const NavigationRailDestination(
-                icon: Icon(Icons.workspace_premium_outlined),
-                selectedIcon: Icon(Icons.workspace_premium_rounded),
-                label: Text('Nâng cấp gói'),
-              ),
-            ],
-            trailing: Expanded(
-              child: Align(
-                alignment: Alignment.bottomLeft,
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 12, left: 4, right: 4),
-                  child: _buildActivePlanBadge(colorScheme),
-                ),
-              ),
-            ),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final railBg = Color.alphaBlend(
+      colorScheme.primary.withValues(alpha: isDark ? 0.05 : 0.045),
+      colorScheme.surfaceContainerLow,
+    );
+
+    final primaryItems = <({
+      int index,
+      String label,
+      IconData? icon,
+      IconData? selectedIcon,
+      Color? selectedIconColor,
+      bool isAi,
+    })>[
+      (
+        index: 0,
+        label: 'Ghi chú',
+        icon: Icons.note_outlined,
+        selectedIcon: Icons.note_rounded,
+        selectedIconColor: null,
+        isAi: false,
+      ),
+      (
+        index: 1,
+        label: 'Yêu thích',
+        icon: Icons.star_outline_rounded,
+        selectedIcon: Icons.star_rounded,
+        selectedIconColor: null,
+        isAi: false,
+      ),
+      (
+        index: 2,
+        label: 'Trợ lý',
+        icon: null,
+        selectedIcon: null,
+        selectedIconColor: null,
+        isAi: true,
+      ),
+      (
+        index: 3,
+        label: 'Veil Keep',
+        icon: Icons.shield_outlined,
+        selectedIcon: Icons.shield_rounded,
+        selectedIconColor: M3ETokens.vaultSafeEmerald,
+        isAi: false,
+      ),
+    ];
+
+    Widget buildRailItem({
+      required int index,
+      required String label,
+      IconData? icon,
+      IconData? selectedIcon,
+      Color? selectedIconColor,
+      bool isAi = false,
+    }) {
+      final selected = _selectedIndex == index;
+      final fg = selected
+          ? (selectedIconColor ?? colorScheme.onPrimaryContainer)
+          : colorScheme.onSurfaceVariant;
+      final bg = selected
+          ? colorScheme.primaryContainer
+          : Colors.transparent;
+
+      final glyph = isAi
+          ? InkveilAiMark(size: 22, color: fg)
+          : Icon(selected ? (selectedIcon ?? icon) : icon, size: 20, color: fg);
+
+      final button = Material(
+        color: bg,
+        borderRadius: BorderRadius.circular(_isRailExtended ? 14 : 20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(_isRailExtended ? 14 : 20),
+          hoverColor: colorScheme.primary.withValues(alpha: 0.08),
+          splashColor: colorScheme.primary.withValues(alpha: 0.14),
+          onTap: () => _onItemTapped(index),
+          child: SizedBox(
+            height: 40,
+            width: _isRailExtended ? double.infinity : 40,
+            child: _isRailExtended
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(
+                      children: [
+                        glyph,
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: selected
+                                  ? colorScheme.onPrimaryContainer
+                                  : colorScheme.onSurface,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : Center(child: glyph),
           ),
-          VerticalDivider(width: 1, thickness: 1, color: colorScheme.outlineVariant.withValues(alpha: 0.25)),
-          Expanded(child: _screens[_selectedIndex]),
-        ],
+        ),
+      );
+
+      if (_isRailExtended) {
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+          child: button,
+        );
+      }
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Tooltip(
+          message: label,
+          preferBelow: false,
+          waitDuration: const Duration(milliseconds: 260),
+          child: button,
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: colorScheme.surface,
+      body: SafeArea(
+        child: Row(
+          children: [
+            // Modern floating vertical pill dock matching Inkveil's mobile
+            // bottom bar and floating editor formatting dock.
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 10, 4, 10),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 240),
+                curve: Curves.easeOutCubic,
+                width: _isRailExtended ? 200 : 56,
+                decoration: BoxDecoration(
+                  color: railBg,
+                  borderRadius: BorderRadius.circular(_isRailExtended ? 22 : 28),
+                  border: Border.all(
+                    color: colorScheme.primary.withValues(alpha: isDark ? 0.14 : 0.10),
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: isDark ? 0.28 : 0.05),
+                      blurRadius: 16,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  crossAxisAlignment: _isRailExtended
+                      ? CrossAxisAlignment.stretch
+                      : CrossAxisAlignment.center,
+                  children: [
+                    const SizedBox(height: 10),
+                    // Top collapse/expand button
+                    Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: _isRailExtended ? 8 : 0,
+                      ),
+                      child: Align(
+                        alignment: _isRailExtended
+                            ? Alignment.centerLeft
+                            : Alignment.center,
+                        child: Tooltip(
+                          message: _isRailExtended ? 'Thu gọn' : 'Mở rộng',
+                          preferBelow: false,
+                          child: Material(
+                            color: Colors.transparent,
+                            shape: const CircleBorder(),
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              hoverColor: colorScheme.primary.withValues(alpha: 0.08),
+                              onTap: () =>
+                                  setState(() => _isRailExtended = !_isRailExtended),
+                              child: SizedBox(
+                                width: 38,
+                                height: 38,
+                                child: Icon(
+                                  _isRailExtended
+                                      ? Icons.menu_open_rounded
+                                      : Icons.menu_rounded,
+                                  size: 20,
+                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    // Primary navigation group (top)
+                    for (final item in primaryItems)
+                      buildRailItem(
+                        index: item.index,
+                        label: item.label,
+                        icon: item.icon,
+                        selectedIcon: item.selectedIcon,
+                        selectedIconColor: item.selectedIconColor,
+                        isAi: item.isAi,
+                      ),
+                    const Spacer(),
+                    // Utility group anchored cleanly at the bottom
+                    buildRailItem(
+                      index: 4,
+                      label: 'Cài đặt',
+                      icon: Icons.settings_outlined,
+                      selectedIcon: Icons.settings_rounded,
+                    ),
+                    const SizedBox(height: 4),
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        _isRailExtended ? 10 : 0,
+                        0,
+                        _isRailExtended ? 10 : 0,
+                        10,
+                      ),
+                      child: _buildActivePlanBadge(colorScheme),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Expanded(child: _screens[_selectedIndex]),
+          ],
+        ),
       ),
     );
   }
@@ -228,46 +395,57 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             'ultra' => 'Ultra',
             _ => 'Standard',
           };
+    final isSelected = _selectedIndex == 5;
     final isPaid = _isLoggedIn &&
         const {'student_lite', 'student_plus', 'student_max', 'pro', 'ultra'}
             .contains(_planId.toLowerCase());
-    final bg = isPaid
+    final bg = (isSelected || isPaid)
         ? colorScheme.primaryContainer
-        : colorScheme.surfaceContainerHigh;
-    final fg = isPaid ? colorScheme.onPrimaryContainer : colorScheme.onSurfaceVariant;
-    final icon = _isLoggedIn ? Icons.workspace_premium_rounded : Icons.person_outline_rounded;
+        : colorScheme.primary.withValues(alpha: 0.08);
+    final fg = (isSelected || isPaid)
+        ? colorScheme.onPrimaryContainer
+        : colorScheme.onSurfaceVariant;
+    final icon = _isLoggedIn
+        ? Icons.workspace_premium_rounded
+        : Icons.person_outline_rounded;
 
     return Tooltip(
-      message: 'Gói $planName',
+      message: 'Nâng cấp gói ($planName)',
+      preferBelow: false,
       child: Material(
         color: bg,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(_isRailExtended ? 14 : 20),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(_isRailExtended ? 14 : 20),
           onTap: () => _onItemTapped(5),
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: _isRailExtended ? 14 : 10,
-              vertical: 8,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(icon, size: 16, color: fg),
-                if (_isRailExtended) ...[
-                  const SizedBox(width: 8),
-                  Text(
-                    planName,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: fg,
-                      letterSpacing: 0.1,
+          child: SizedBox(
+            height: 40,
+            width: _isRailExtended ? double.infinity : 40,
+            child: _isRailExtended
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(
+                      children: [
+                        Icon(icon, size: 19, color: fg),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            planName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: fg,
+                              letterSpacing: 0.1,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
-              ],
-            ),
+                  )
+                : Center(child: Icon(icon, size: 19, color: fg)),
           ),
         ),
       ),

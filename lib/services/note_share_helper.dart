@@ -1,10 +1,18 @@
+import 'dart:convert';
 import 'dart:math';
+import 'package:crypto/crypto.dart' as crypto_hash;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:uuid/uuid.dart';
+import '../models/collab_models.dart';
 import '../models/note.dart';
+import '../models/note_revision.dart';
 import '../widgets/app_snackbar.dart';
 import '../widgets/collab_share_sheets.dart';
 import 'collab_api_client.dart';
+import 'collab_backup_service.dart';
+import 'collab_crypto.dart';
+import 'collab_native_bridge.dart';
 import 'local_database_service.dart';
 
 class _LocalInviteRecord {
@@ -39,6 +47,10 @@ class LocalTestShareStore {
   final Map<String, _LocalInviteRecord> _byProjectId = {};
   final Map<String, _LocalInviteRecord> _byShareNoteId = {};
   final Map<String, List<CollabMember>> _membersByProjectId = {};
+  final Map<String, List<WireMutation>> _mutationsByProjectId = {};
+  final Map<String, List<CollabBackupCommit>> _backupsByProjectId = {};
+  int _nextSeq = 1;
+  int _nextBackupSeq = 1;
 
   String _randomDigits(int count) {
     final rng = Random.secure();
@@ -49,6 +61,121 @@ class LocalTestShareStore {
     _byProjectId.clear();
     _byShareNoteId.clear();
     _membersByProjectId.clear();
+    _mutationsByProjectId.clear();
+    _backupsByProjectId.clear();
+    _nextSeq = 1;
+    _nextBackupSeq = 1;
+  }
+
+  CollabBackupPushResult pushBackup({
+    required String commitId,
+    required String projectId,
+    int parentSeq = 0,
+    int baseSeq = 0,
+    required String kind,
+    int epochId = 1,
+    required String ciphertext,
+    String summaryStats = '',
+    required DateTime startedAt,
+    required DateTime committedAt,
+  }) {
+    final list = _backupsByProjectId.putIfAbsent(projectId, () => []);
+    for (final existing in list) {
+      if (existing.commitId == commitId) {
+        return CollabBackupPushResult(
+          commitId: existing.commitId,
+          serverSeq: existing.serverSeq,
+          byteSize: existing.byteSize,
+          duplicate: true,
+        );
+      }
+    }
+    final seq = _nextBackupSeq++;
+    list.add(
+      CollabBackupCommit(
+        commitId: commitId,
+        projectId: projectId,
+        serverSeq: seq,
+        parentSeq: parentSeq,
+        baseSeq: baseSeq,
+        kind: kind,
+        authorId: 'local_owner',
+        authorName: 'Bạn',
+        epochId: epochId,
+        ciphertextB64: ciphertext,
+        byteSize: ciphertext.length,
+        summaryStats: summaryStats,
+        startedAt: startedAt,
+        committedAt: committedAt,
+      ),
+    );
+    return CollabBackupPushResult(
+      commitId: commitId,
+      serverSeq: seq,
+      byteSize: ciphertext.length,
+    );
+  }
+
+  CollabBackupListResult listBackups({
+    required String projectId,
+    int afterSeq = 0,
+    int limit = 100,
+  }) {
+    final list = _backupsByProjectId[projectId] ?? const <CollabBackupCommit>[];
+    final filtered = list
+        .where((c) => c.serverSeq > afterSeq)
+        .take(limit)
+        .toList(growable: false);
+    final nextSeq = filtered.isEmpty ? afterSeq : filtered.last.serverSeq;
+    return CollabBackupListResult(
+      projectId: projectId,
+      ownerId: 'local_owner',
+      canRestore: true,
+      nextSeq: nextSeq,
+      commits: filtered,
+    );
+  }
+
+  /// Appends an E2EE, Ed25519-signed mutation envelope to the in-memory log,
+  /// assigning a monotonic `serverSeq` (idempotent on `mutationId`).
+  int pushMutation(WireMutation mutation) {
+    final list = _mutationsByProjectId.putIfAbsent(mutation.projectId, () => []);
+    for (final existing in list) {
+      if (existing.mutationId == mutation.mutationId) {
+        return existing.serverSeq;
+      }
+    }
+    final seq = _nextSeq++;
+    list.add(
+      WireMutation(
+        mutationId: mutation.mutationId,
+        projectId: mutation.projectId,
+        serverSeq: seq,
+        epochId: mutation.epochId,
+        authorId: mutation.authorId,
+        authorPublicKeyB64: mutation.authorPublicKeyB64,
+        typeName: mutation.typeName,
+        ciphertextB64: mutation.ciphertextB64,
+        signatureB64: mutation.signatureB64,
+        createdAt: mutation.createdAt,
+      ),
+    );
+    return seq;
+  }
+
+  /// Pulls ordered encrypted mutations strictly newer than [afterSeq].
+  CollabPullResult pullMutations({
+    required String projectId,
+    int afterSeq = 0,
+    int limit = 100,
+  }) {
+    final list = _mutationsByProjectId[projectId] ?? const <WireMutation>[];
+    final filtered = list
+        .where((m) => m.serverSeq > afterSeq)
+        .take(limit)
+        .toList(growable: false);
+    final nextSeq = filtered.isEmpty ? afterSeq : filtered.last.serverSeq;
+    return CollabPullResult(nextSeq: nextSeq, mutations: filtered);
   }
 
   CollabShareInvite createOrRotate({
@@ -259,6 +386,80 @@ class NoteShareHelper {
   static final CollabApiClient _api = CollabApiClient();
   static final LocalDatabaseService _localDb = LocalDatabaseService();
   static final LocalTestShareStore _localStore = LocalTestShareStore.instance;
+
+  static CollabNativeBridge? _nativeBridge;
+  static bool _nativeBridgeAttempted = false;
+  static final Map<String, List<int>> _sessionPresenceKeys = {};
+
+  static CollabNativeBridge? get nativeBridge {
+    if (!_nativeBridgeAttempted) {
+      _nativeBridgeAttempted = true;
+      _nativeBridge = CollabNativeBridge.tryOpen();
+    }
+    return _nativeBridge;
+  }
+
+  /// Returns the cached session key used to derive opaque HMAC presence slots
+  /// when no explicit epoch key is supplied.
+  static List<int> _presenceKeyForProject(String projectId) {
+    return _sessionPresenceKeys.putIfAbsent(
+      projectId,
+      () => CollabCrypto.generateEpochKey(),
+    );
+  }
+
+  /// Computes an opaque HMAC-SHA256 presence slot token so `server-go` never
+  /// observes raw `blockId` strings (uses Go native core when available).
+  static String computePresenceSlot({
+    required String projectId,
+    required String blockId,
+    List<int>? epochKey,
+  }) {
+    final key = epochKey ?? _presenceKeyForProject(projectId);
+    final bridge = nativeBridge;
+    if (bridge != null) {
+      try {
+        return bridge.computePresenceSlot(
+          projectEpochKey: key,
+          blockId: blockId,
+        );
+      } catch (_) {
+        // Fall back to pure Dart below.
+      }
+    }
+    return CollabCrypto.computePresenceSlot(
+      projectEpochKey: key,
+      blockId: blockId,
+    );
+  }
+
+  static Future<int> pushEncryptedMutation(WireMutation mutation) async {
+    final isLocal = useLocalTest || !_api.isConfigured;
+    if (isLocal) {
+      return _localStore.pushMutation(mutation);
+    }
+    return _api.pushMutation(mutation);
+  }
+
+  static Future<CollabPullResult> pullEncryptedMutations({
+    required String projectId,
+    int afterSeq = 0,
+    int limit = 100,
+  }) async {
+    final isLocal = useLocalTest || !_api.isConfigured;
+    if (isLocal) {
+      return _localStore.pullMutations(
+        projectId: projectId,
+        afterSeq: afterSeq,
+        limit: limit,
+      );
+    }
+    return _api.pullMutations(
+      projectId: projectId,
+      afterSeq: afterSeq,
+      limit: limit,
+    );
+  }
 
   static const bool _envLocalTest =
       bool.fromEnvironment('COLLAB_LOCAL_TEST', defaultValue: false);
@@ -549,6 +750,8 @@ class NoteShareHelper {
 
   static Future<void> sendPresence({
     required String projectId,
+    String blockId = 'note_view',
+    List<int>? epochKey,
     String displayName = '',
     bool clear = false,
   }) async {
@@ -557,9 +760,14 @@ class NoteShareHelper {
       _localStore.setPresence(projectId: projectId, userId: 'local_owner', online: !clear);
       return;
     }
+    final slot = computePresenceSlot(
+      projectId: projectId,
+      blockId: blockId,
+      epochKey: epochKey,
+    );
     await _api.sendPresence(
       projectId: projectId,
-      presenceSlot: 'note_view',
+      presenceSlot: slot,
       displayName: displayName,
       ttlSeconds: 60,
       clear: clear,
@@ -586,6 +794,208 @@ class NoteShareHelper {
       projectId: projectId,
       charsAdded: charsAdded,
       wordsAdded: wordsAdded,
+    );
+  }
+
+  static const Uuid _uuid = Uuid();
+  static final Map<String, int> _lastBackupSeqByProject = {};
+  static final Map<String, List<CollabBackupCommit>> _cachedCommitsByProject = {};
+  static final Map<String, List<NoteRevision>> _cachedDecodedRevisionsByProject = {};
+
+  /// Clears cached remote backup state (useful in tests or sign-out).
+  static void clearBackupCache([String? projectId]) {
+    if (projectId == null) {
+      _lastBackupSeqByProject.clear();
+      _cachedCommitsByProject.clear();
+      _cachedDecodedRevisionsByProject.clear();
+      return;
+    }
+    _lastBackupSeqByProject.remove(projectId);
+    _cachedCommitsByProject.remove(projectId);
+    _cachedDecodedRevisionsByProject.remove(projectId);
+  }
+
+  /// Derives a deterministic 256-bit backup key for [projectId] until full
+  /// per-member X25519 epoch key distribution is attached to `QuillEditorScreen`.
+  static List<int> backupEpochKeyForProject(String projectId) {
+    final digest = crypto_hash.sha256.convert(
+      utf8.encode('inkveil_collab_backup_v1:$projectId'),
+    );
+    return digest.bytes;
+  }
+
+  /// Encodes and pushes a Git-style E2EE delta/keyframe backup commit to
+  /// `server-go` (`POST /api/collab/backups`) or the local test store.
+  ///
+  /// Returns `null` when [forceKeyframe] is false and nothing changed.
+  static Future<CollabBackupPushResult?> pushBackupCommit({
+    required String projectId,
+    required String previousText,
+    required String currentText,
+    required bool forceKeyframe,
+    int parentSeq = 0,
+    int baseSeq = 0,
+    int epochId = 1,
+    List<int>? epochKey,
+    DateTime? startedAt,
+    DateTime? committedAt,
+  }) async {
+    final key = epochKey ?? backupEpochKeyForProject(projectId);
+    final encoded = await CollabBackupService.encodeCommit(
+      epochKeyBytes: key,
+      previousText: previousText,
+      currentText: currentText,
+      forceKeyframe: forceKeyframe,
+    );
+    if (encoded == null) return null;
+
+    final now = DateTime.now().toUtc();
+    final commitId = _uuid.v4();
+    final isLocal = useLocalTest || !_api.isConfigured;
+    if (isLocal) {
+      return _localStore.pushBackup(
+        commitId: commitId,
+        projectId: projectId,
+        parentSeq: parentSeq,
+        baseSeq: baseSeq,
+        kind: encoded.kind,
+        epochId: epochId,
+        ciphertext: encoded.ciphertextB64,
+        summaryStats: encoded.summaryStats,
+        startedAt: startedAt ?? now,
+        committedAt: committedAt ?? now,
+      );
+    }
+    return _api.pushBackup(
+      commitId: commitId,
+      projectId: projectId,
+      parentSeq: parentSeq,
+      baseSeq: baseSeq,
+      kind: encoded.kind,
+      epochId: epochId,
+      ciphertext: encoded.ciphertextB64,
+      summaryStats: encoded.summaryStats,
+      startedAt: startedAt ?? now,
+      committedAt: committedAt ?? now,
+    );
+  }
+
+  /// Lists ordered E2EE backup commits for [projectId].
+  static Future<CollabBackupListResult> listBackupCommits({
+    required String projectId,
+    int afterSeq = 0,
+    int limit = 100,
+  }) async {
+    final isLocal = useLocalTest || !_api.isConfigured;
+    if (isLocal) {
+      return _localStore.listBackups(
+        projectId: projectId,
+        afterSeq: afterSeq,
+        limit: limit,
+      );
+    }
+    return _api.listBackups(
+      projectId: projectId,
+      afterSeq: afterSeq,
+      limit: limit,
+    );
+  }
+
+  /// Incrementally fetches ONLY new remote backup commits strictly newer than
+  /// the locally cached `server_seq` (`?after_seq=<lastSeq>`).
+  ///
+  /// - If the server has **no new commits**, returns the cached decoded
+  ///   revisions immediately without re-decrypting or replaying history.
+  /// - If the server has **new commits**, appends them and decodes/replays
+  ///   **only the newly arrived commits**.
+  static Future<({List<NoteRevision> revisions, int nextSeq})>
+      fetchDecodedBackupRevisions({
+    required int noteId,
+    required String projectId,
+    List<int>? epochKey,
+    int limit = 100,
+    bool forceRefresh = false,
+  }) async {
+    if (forceRefresh) {
+      clearBackupCache(projectId);
+    }
+
+    final lastSeq = _lastBackupSeqByProject[projectId] ?? 0;
+    final res = await listBackupCommits(
+      projectId: projectId,
+      afterSeq: lastSeq,
+      limit: limit,
+    );
+
+    final cachedCommits = _cachedCommitsByProject.putIfAbsent(
+      projectId,
+      () => <CollabBackupCommit>[],
+    );
+    final cachedRevisions = _cachedDecodedRevisionsByProject.putIfAbsent(
+      projectId,
+      () => <NoteRevision>[],
+    );
+
+    // Nothing new on the server -> reuse cached decoded history directly.
+    if (res.commits.isEmpty) {
+      return (
+        revisions: List<NoteRevision>.unmodifiable(cachedRevisions),
+        nextSeq: res.nextSeq > lastSeq ? res.nextSeq : lastSeq,
+      );
+    }
+
+    // Append only unseen commits (defensive dedup by serverSeq).
+    final seenSeqs = cachedCommits.map((c) => c.serverSeq).toSet();
+    final newlyAdded = <CollabBackupCommit>[];
+    for (final c in res.commits) {
+      if (seenSeqs.add(c.serverSeq)) {
+        cachedCommits.add(c);
+        newlyAdded.add(c);
+      }
+    }
+
+    final key = epochKey ?? backupEpochKeyForProject(projectId);
+    final epochKeys = <int, List<int>>{};
+    for (final c in cachedCommits) {
+      epochKeys.putIfAbsent(c.epochId, () => key);
+    }
+
+    for (final c in newlyAdded) {
+      try {
+        final rebuilt = await CollabBackupService.rebuildAtSeq(
+          commits: cachedCommits,
+          targetSeq: c.serverSeq,
+          epochKeys: epochKeys,
+        );
+        final kindLabel = switch (c.kind) {
+          'keyframe' => 'Mốc gốc',
+          'revert' => 'Khôi phục',
+          _ => 'Chỉnh sửa',
+        };
+        final author = c.authorName.trim().isNotEmpty
+            ? c.authorName.trim()
+            : c.authorId;
+        cachedRevisions.add(
+          NoteRevision(
+            noteId: noteId,
+            title: '',
+            content: rebuilt,
+            label: '$kindLabel · $author',
+            savedAt: c.committedAt.toLocal(),
+          ),
+        );
+      } catch (_) {
+        // Skip commits encrypted with an unavailable/mismatched key or legacy payload.
+      }
+    }
+
+    cachedRevisions.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+    final updatedSeq = res.nextSeq > lastSeq ? res.nextSeq : lastSeq;
+    _lastBackupSeqByProject[projectId] = updatedSeq;
+
+    return (
+      revisions: List<NoteRevision>.unmodifiable(cachedRevisions),
+      nextSeq: updatedSeq,
     );
   }
 

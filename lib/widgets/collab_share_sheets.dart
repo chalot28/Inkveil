@@ -605,23 +605,50 @@ class _ShareNoteSheetState extends State<ShareNoteSheet> {
 /// immediately by entering its permanent 9-digit ID + active 8-digit code.
 class JoinShareSheet extends StatefulWidget {
   final Future<CollabJoinResult> Function(String shareNoteId, String code) onJoin;
+  final bool isDialog;
 
-  const JoinShareSheet({super.key, required this.onJoin});
+  const JoinShareSheet({
+    super.key,
+    required this.onJoin,
+    this.isDialog = false,
+  });
 
   static Future<CollabJoinResult?> show(
     BuildContext context, {
     required Future<CollabJoinResult> Function(String shareNoteId, String code) onJoin,
   }) {
+    final cs = Theme.of(context).colorScheme;
+    final isWide = MediaQuery.sizeOf(context).width >= 600;
+
+    if (isWide) {
+      return showDialog<CollabJoinResult>(
+        context: context,
+        builder: (_) => Dialog(
+          backgroundColor: cs.surfaceContainerLow,
+          surfaceTintColor: Colors.transparent,
+          elevation: 8,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(M3ETokens.bottomSheetRadius),
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 430),
+            child: JoinShareSheet(onJoin: onJoin, isDialog: true),
+          ),
+        ),
+      );
+    }
+
     return showModalBottomSheet<CollabJoinResult>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
+      backgroundColor: cs.surfaceContainerLow,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(
           top: Radius.circular(M3ETokens.bottomSheetRadius),
         ),
       ),
-      builder: (_) => JoinShareSheet(onJoin: onJoin),
+      builder: (_) => JoinShareSheet(onJoin: onJoin, isDialog: false),
     );
   }
 
@@ -632,14 +659,68 @@ class JoinShareSheet extends StatefulWidget {
 class _JoinShareSheetState extends State<JoinShareSheet> {
   final TextEditingController _idCtrl = TextEditingController();
   final TextEditingController _codeCtrl = TextEditingController();
+  final FocusNode _codeFocus = FocusNode();
   bool _submitting = false;
   String? _errorText;
 
   @override
+  void initState() {
+    super.initState();
+    _idCtrl.addListener(_onInputChanged);
+    _codeCtrl.addListener(_onInputChanged);
+  }
+
+  @override
   void dispose() {
+    _idCtrl.removeListener(_onInputChanged);
+    _codeCtrl.removeListener(_onInputChanged);
     _idCtrl.dispose();
     _codeCtrl.dispose();
+    _codeFocus.dispose();
     super.dispose();
+  }
+
+  void _onInputChanged() {
+    if (_errorText != null) {
+      setState(() => _errorText = null);
+    } else {
+      setState(() {});
+    }
+    if (_idCtrl.text.length == 9 && _codeCtrl.text.isEmpty) {
+      _codeFocus.requestFocus();
+    }
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    try {
+      final clip = await Clipboard.getData('text/plain');
+      final text = clip?.text ?? '';
+      if (text.trim().isEmpty) return;
+
+      final nineMatch = RegExp(r'\b(\d[\s-]?){8}\d\b').firstMatch(text);
+      final eightMatch = RegExp(r'\b(\d[\s-]?){7}\d\b').firstMatch(text);
+      final allDigits = text.replaceAll(RegExp(r'\D'), '');
+
+      String? parsedId;
+      String? parsedCode;
+      if (nineMatch != null) {
+        parsedId = nineMatch.group(0)!.replaceAll(RegExp(r'\D'), '');
+        final remainder = text.replaceFirst(nineMatch.group(0)!, '');
+        final remDigits = remainder.replaceAll(RegExp(r'\D'), '');
+        if (remDigits.length >= 8) parsedCode = remDigits.substring(0, 8);
+      } else if (allDigits.length >= 17) {
+        parsedId = allDigits.substring(0, 9);
+        parsedCode = allDigits.substring(9, 17);
+      } else if (eightMatch != null) {
+        parsedCode = eightMatch.group(0)!.replaceAll(RegExp(r'\D'), '');
+      }
+
+      if (parsedId != null) _idCtrl.text = parsedId;
+      if (parsedCode != null) _codeCtrl.text = parsedCode;
+      if (parsedId != null && parsedCode == null) {
+        _codeFocus.requestFocus();
+      }
+    } catch (_) {}
   }
 
   Future<void> _submit() async {
@@ -670,113 +751,247 @@ class _JoinShareSheetState extends State<JoinShareSheet> {
     }
   }
 
+  Widget _buildInputRow({
+    required ColorScheme cs,
+    required TextEditingController controller,
+    required String label,
+    required String hint,
+    required int expectedLength,
+    required double fontSize,
+    FocusNode? focusNode,
+    bool autoFocus = false,
+    ValueChanged<String>? onSubmitted,
+  }) {
+    final len = controller.text.length;
+    final complete = len == expectedLength;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 34,
+            child: Text(
+              label,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: controller,
+              focusNode: focusNode,
+              autofocus: autoFocus,
+              keyboardType: TextInputType.number,
+              inputFormatters: [
+                FilteringTextInputFormatter.digitsOnly,
+                LengthLimitingTextInputFormatter(expectedLength),
+              ],
+              style: M3ETokens.monoStyle(
+                fontSize: fontSize,
+                fontWeight: FontWeight.w700,
+                color: cs.onSurface,
+              ).copyWith(letterSpacing: 1.8),
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                filled: false,
+                contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                hintText: hint,
+                hintStyle: M3ETokens.monoStyle(
+                  fontSize: fontSize,
+                  fontWeight: FontWeight.w500,
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.35),
+                ).copyWith(letterSpacing: 1.8),
+              ),
+              onSubmitted: onSubmitted,
+            ),
+          ),
+          const SizedBox(width: 8),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 160),
+            child: complete
+                ? Icon(
+                    Icons.check_circle_rounded,
+                    key: const ValueKey('ok'),
+                    size: 17,
+                    color: M3ETokens.vaultSafeEmerald,
+                  )
+                : const SizedBox(width: 17, height: 17, key: ValueKey('empty')),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final isDialog = widget.isDialog;
+    final bottomInset = isDialog ? 0.0 : MediaQuery.of(context).viewInsets.bottom;
 
     return SafeArea(
       top: false,
       child: Padding(
-        padding: EdgeInsets.fromLTRB(20, 12, 20, 24 + bottomInset),
+        padding: EdgeInsets.fromLTRB(22, isDialog ? 22 : 12, 22, 22 + bottomInset),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 16),
-                decoration: BoxDecoration(
-                  color: cs.outlineVariant,
-                  borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+            if (!isDialog)
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 16),
+                  decoration: BoxDecoration(
+                    color: cs.outlineVariant,
+                    borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+                  ),
                 ),
               ),
-            ),
-            Text(
-              'Tham gia ghi chú',
-              style: Theme.of(context).textTheme.headlineSmall,
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'Nhập ID ghi chú (9 số) và mã truy cập (8 số) để mở ngay.',
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-            const SizedBox(height: 18),
-            TextField(
-              controller: _idCtrl,
-              keyboardType: TextInputType.number,
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                LengthLimitingTextInputFormatter(9),
+            // Ultra-clean header: title + close button only
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Tham gia ghi chú',
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSurface,
+                        ),
+                  ),
+                ),
+                if (isDialog)
+                  IconButton(
+                    tooltip: 'Đóng',
+                    visualDensity: VisualDensity.compact,
+                    color: cs.onSurfaceVariant,
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
               ],
-              style: M3ETokens.monoStyle(fontSize: 20, fontWeight: FontWeight.w600),
-              decoration: InputDecoration(
-                labelText: 'ID ghi chú (9 số)',
-                hintText: '482910537',
-                prefixIcon: const Icon(Icons.tag_rounded),
-                filled: true,
-                fillColor: cs.surfaceContainerHigh,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
-                  borderSide: BorderSide.none,
-                ),
-              ),
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _codeCtrl,
-              keyboardType: TextInputType.number,
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                LengthLimitingTextInputFormatter(8),
-              ],
-              style: M3ETokens.monoStyle(fontSize: 22, fontWeight: FontWeight.w700),
-              decoration: InputDecoration(
-                labelText: 'Mã truy cập (8 số)',
-                hintText: '12345678',
-                prefixIcon: const Icon(Icons.pin_outlined),
-                filled: true,
-                fillColor: cs.surfaceContainerHigh,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
-                  borderSide: BorderSide.none,
+            const SizedBox(height: 14),
+            // Unified warm tonal code card matching the right collab panel
+            Container(
+              decoration: BoxDecoration(
+                color: Color.alphaBlend(
+                  cs.primary.withValues(alpha: 0.08),
+                  cs.surfaceContainer,
                 ),
+                borderRadius: BorderRadius.circular(M3ETokens.cardRadius),
               ),
-              onSubmitted: (_) => _submit(),
+              child: Column(
+                children: [
+                  _buildInputRow(
+                    cs: cs,
+                    controller: _idCtrl,
+                    label: 'ID',
+                    hint: '000000000',
+                    expectedLength: 9,
+                    fontSize: 18,
+                    autoFocus: true,
+                    onSubmitted: (_) => _codeFocus.requestFocus(),
+                  ),
+                  Divider(
+                    height: 1,
+                    indent: 14,
+                    endIndent: 14,
+                    color: cs.primary.withValues(alpha: 0.14),
+                  ),
+                  _buildInputRow(
+                    cs: cs,
+                    controller: _codeCtrl,
+                    focusNode: _codeFocus,
+                    label: 'Mã',
+                    hint: '00000000',
+                    expectedLength: 8,
+                    fontSize: 19,
+                    onSubmitted: (_) => _submit(),
+                  ),
+                ],
+              ),
             ),
             if (_errorText != null) ...[
               const SizedBox(height: 12),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                 decoration: BoxDecoration(
-                  color: cs.errorContainer.withValues(alpha: 0.7),
+                  color: cs.errorContainer.withValues(alpha: 0.72),
                   borderRadius: BorderRadius.circular(14),
                 ),
-                child: Text(
-                  _errorText!,
-                  style: TextStyle(color: cs.onErrorContainer, fontSize: 13),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.error_outline_rounded,
+                      size: 16,
+                      color: cs.onErrorContainer,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _errorText!,
+                        style: TextStyle(
+                          color: cs.onErrorContainer,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
-            const SizedBox(height: 18),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+            const SizedBox(height: 14),
+            // Action bar: minimalist text-only actions
+            Row(
+              children: [
+                TextButton(
+                  onPressed: _submitting ? null : _pasteFromClipboard,
+                  style: TextButton.styleFrom(
+                    foregroundColor: cs.onSurfaceVariant,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(
+                        M3ETokens.chipPillRadius,
+                      ),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
+                  ),
+                  child: const Text('Dán mã'),
                 ),
-                padding: const EdgeInsets.symmetric(vertical: 15),
-              ),
-              onPressed: _submitting ? null : _submit,
-              icon: _submitting
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.login_rounded, size: 20),
-              label: const Text('Tham gia ngay'),
+                const Spacer(),
+                FilledButton(
+                  style: FilledButton.styleFrom(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(
+                        M3ETokens.chipPillRadius,
+                      ),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 22,
+                      vertical: 12,
+                    ),
+                    elevation: 0,
+                  ),
+                  onPressed: _submitting ? null : _submit,
+                  child: _submitting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('Tham gia ngay'),
+                ),
+              ],
             ),
           ],
         ),

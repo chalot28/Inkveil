@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
@@ -691,52 +692,276 @@ class _NoteListScreenState extends State<NoteListScreen> {
   }
 
   Widget _buildFilterChips(ColorScheme colorScheme, List<String> tags) {
-    final chips = <({String label, SmartFilter filter})>[
-      (label: 'Tất cả', filter: SmartFilter.all),
-      (label: 'Đã ghim', filter: SmartFilter.pinned),
-      (label: 'Được chia sẻ', filter: SmartFilter.shared),
-      (label: 'Liên kết', filter: SmartFilter.hasLinks),
-      ...tags.take(8).map((t) => (label: '#$t', filter: SmartFilter.byTag(t))),
+    final mainChips = <({
+      String label,
+      SmartFilter filter,
+      IconData icon,
+      IconData selectedIcon,
+    })>[
+      (
+        label: 'Tất cả',
+        filter: SmartFilter.all,
+        icon: Icons.grid_view_outlined,
+        selectedIcon: Icons.grid_view_rounded,
+      ),
+      (
+        label: 'Đã ghim',
+        filter: SmartFilter.pinned,
+        icon: Icons.push_pin_outlined,
+        selectedIcon: Icons.push_pin_rounded,
+      ),
+      (
+        label: 'Đang chia sẻ',
+        filter: SmartFilter.sharedByMe,
+        icon: Icons.share_outlined,
+        selectedIcon: Icons.share_rounded,
+      ),
+      (
+        label: 'Được chia sẻ',
+        filter: SmartFilter.shared,
+        icon: Icons.group_outlined,
+        selectedIcon: Icons.group_rounded,
+      ),
+      (
+        label: 'Liên kết',
+        filter: SmartFilter.hasLinks,
+        icon: Icons.link_rounded,
+        selectedIcon: Icons.link_rounded,
+      ),
+    ];
+
+    Widget buildChip(({
+      String label,
+      SmartFilter filter,
+      IconData? icon,
+      IconData? selectedIcon,
+    }) item) {
+      final selected = _activeFilter == item.filter;
+      final hasIcon = item.icon != null;
+      final radius = selected
+          ? M3ETokens.chipSelectedRadius
+          : M3ETokens.chipPillRadius;
+      final fg = selected
+          ? colorScheme.onPrimaryContainer
+          : colorScheme.onSurfaceVariant;
+      final bg = selected
+          ? colorScheme.primaryContainer
+          : colorScheme.surfaceContainerHighest.withValues(alpha: 0.48);
+
+      return Tooltip(
+        message: item.label,
+        waitDuration: const Duration(milliseconds: 300),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(radius),
+            splashColor: colorScheme.primary.withValues(alpha: 0.14),
+            highlightColor: colorScheme.primary.withValues(alpha: 0.08),
+            onTap: () => setState(() => _activeFilter = item.filter),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              height: 36,
+              alignment: Alignment.center,
+              padding: EdgeInsets.symmetric(
+                horizontal: hasIcon ? (selected ? 12 : 10) : 12,
+              ),
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(radius),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (hasIcon)
+                    Icon(
+                      selected
+                          ? (item.selectedIcon ?? item.icon)
+                          : item.icon,
+                      size: 17,
+                      color: fg,
+                    ),
+                  AnimatedSize(
+                    duration: const Duration(milliseconds: 240),
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.centerLeft,
+                    child: (!hasIcon || selected)
+                        ? Padding(
+                            padding: EdgeInsets.only(left: hasIcon ? 6 : 0),
+                            child: Text(
+                              item.label,
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.fade,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                color: fg,
+                              ),
+                            ),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // When there are no tags, animate flex + label reveal on a constant widget
+    // tree (never toggling Expanded on/off) for silky 60fps transitions.
+    if (tags.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: SizedBox(
+          height: 40,
+          child: Row(
+            children: [
+              for (var i = 0; i < mainChips.length; i++) ...[
+                if (i > 0) const SizedBox(width: 6),
+                Builder(
+                  builder: (context) {
+                    final item = mainChips[i];
+                    final selected = _activeFilter == item.filter;
+                    return TweenAnimationBuilder<double>(
+                      tween: Tween<double>(end: selected ? 1.0 : 0.0),
+                      duration: const Duration(milliseconds: 280),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, t, _) {
+                        final radius =
+                            M3ETokens.chipPillRadius * (1 - t) +
+                                M3ETokens.chipSelectedRadius * t;
+                        final bg = Color.lerp(
+                          colorScheme.surfaceContainerHighest
+                              .withValues(alpha: 0.48),
+                          colorScheme.primaryContainer,
+                          t,
+                        )!;
+                        final fg = Color.lerp(
+                          colorScheme.onSurfaceVariant,
+                          colorScheme.onPrimaryContainer,
+                          t,
+                        )!;
+                        return Expanded(
+                          flex: (100 + t * 180).round(),
+                          child: Tooltip(
+                            message: item.label,
+                            waitDuration: const Duration(milliseconds: 300),
+                            child: Material(
+                              color: bg,
+                              borderRadius: BorderRadius.circular(radius),
+                              clipBehavior: Clip.antiAlias,
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(radius),
+                                splashColor:
+                                    colorScheme.primary.withValues(alpha: 0.14),
+                                highlightColor:
+                                    colorScheme.primary.withValues(alpha: 0.08),
+                                onTap: () =>
+                                    setState(() => _activeFilter = item.filter),
+                                child: SizedBox(
+                                  height: 36,
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      Icon(
+                                        t > 0.5 ? item.selectedIcon : item.icon,
+                                        size: 17,
+                                        color: fg,
+                                      ),
+                                      if (t > 0.01)
+                                        Flexible(
+                                          child: ClipRect(
+                                            child: Align(
+                                              alignment: Alignment.centerLeft,
+                                              widthFactor: t.clamp(0.0, 1.0),
+                                              child: Opacity(
+                                                opacity:
+                                                    ((t - 0.15) / 0.85)
+                                                        .clamp(0.0, 1.0),
+                                                child: Padding(
+                                                  padding: const EdgeInsets.only(
+                                                    left: 6,
+                                                  ),
+                                                  child: Text(
+                                                    item.label,
+                                                    maxLines: 1,
+                                                    softWrap: false,
+                                                    overflow: TextOverflow.clip,
+                                                    style: TextStyle(
+                                                      fontSize: 12.5,
+                                                      fontWeight: t > 0.5
+                                                          ? FontWeight.w600
+                                                          : FontWeight.w500,
+                                                      color: fg,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    final allItems = <({
+      String label,
+      SmartFilter filter,
+      IconData? icon,
+      IconData? selectedIcon,
+    })>[
+      ...mainChips.map((c) => (
+            label: c.label,
+            filter: c.filter,
+            icon: c.icon,
+            selectedIcon: c.selectedIcon,
+          )),
+      ...tags.take(8).map((t) => (
+            label: '#$t',
+            filter: SmartFilter.byTag(t),
+            icon: null,
+            selectedIcon: null,
+          )),
     ];
 
     return SizedBox(
       height: 40,
-      child: ListView.separated(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        scrollDirection: Axis.horizontal,
-        itemCount: chips.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final item = chips[index];
-          final selected = _activeFilter == item.filter;
-          return GestureDetector(
-            onTap: () => setState(() => _activeFilter = item.filter),
-            child: AnimatedContainer(
-              duration: M3ETokens.springDuration,
-              curve: M3ETokens.springCurve,
-              alignment: Alignment.center,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              decoration: BoxDecoration(
-                color: selected
-                    ? colorScheme.primaryContainer
-                    : colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-                borderRadius: BorderRadius.circular(
-                  selected ? M3ETokens.chipSelectedRadius : M3ETokens.chipPillRadius,
-                ),
-              ),
-              child: Text(
-                item.label,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                  color: selected
-                      ? colorScheme.onPrimaryContainer
-                      : colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          );
-        },
+      child: ScrollConfiguration(
+        behavior: ScrollConfiguration.of(context).copyWith(
+          dragDevices: const {
+            PointerDeviceKind.touch,
+            PointerDeviceKind.mouse,
+            PointerDeviceKind.trackpad,
+          },
+        ),
+        child: ListView.separated(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          itemCount: allItems.length,
+          separatorBuilder: (_, _) => const SizedBox(width: 6),
+          itemBuilder: (context, index) => buildChip(allItems[index]),
+        ),
       ),
     );
   }
@@ -836,7 +1061,20 @@ class _NoteListScreenState extends State<NoteListScreen> {
                       const SizedBox(width: 6),
                     ],
                     if (note.isShared) ...[
-                      Icon(Icons.group_rounded, size: 16, color: colorScheme.primary),
+                      Tooltip(
+                        message: (note.myRole == null || note.myRole == 'owner')
+                            ? 'Bạn đang chia sẻ'
+                            : 'Được chia sẻ với bạn',
+                        child: Icon(
+                          (note.myRole == null || note.myRole == 'owner')
+                              ? Icons.share_rounded
+                              : Icons.group_rounded,
+                          size: 16,
+                          color: (note.myRole == null || note.myRole == 'owner')
+                              ? colorScheme.primary
+                              : colorScheme.tertiary,
+                        ),
+                      ),
                       const SizedBox(width: 6),
                     ],
                     Expanded(

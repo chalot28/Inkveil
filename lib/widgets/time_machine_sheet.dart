@@ -10,12 +10,16 @@ class TimeMachineSheet extends StatefulWidget {
   final List<NoteRevision> revisions;
   final String currentPlainText;
   final void Function(NoteRevision selected) onRestore;
+  final int initialIndex;
+  final bool canRestore;
 
   const TimeMachineSheet({
     super.key,
     required this.revisions,
     required this.currentPlainText,
     required this.onRestore,
+    this.initialIndex = 0,
+    this.canRestore = true,
   });
 
   @override
@@ -23,8 +27,16 @@ class TimeMachineSheet extends StatefulWidget {
 }
 
 class _TimeMachineSheetState extends State<TimeMachineSheet> {
-  int _selectedIndex = 0;
+  late int _selectedIndex;
   final DiffMatchPatch _dmp = DiffMatchPatch();
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedIndex = widget.revisions.isEmpty
+        ? 0
+        : widget.initialIndex.clamp(0, widget.revisions.length - 1);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -61,17 +73,42 @@ class _TimeMachineSheetState extends State<TimeMachineSheet> {
               children: [
                 const Icon(Icons.history, size: 22),
                 const SizedBox(width: 8),
-                Text('Time Machine (${widget.revisions.length} mốc)',
-                    style: Theme.of(context).textTheme.titleLarge),
-                const Spacer(),
-                FilledButton.icon(
-                  onPressed: () {
-                    Navigator.pop(context);
-                    widget.onRestore(selected);
-                  },
-                  icon: const Icon(Icons.restore, size: 16),
-                  label: const Text('Khôi phục'),
+                Expanded(
+                  child: Text(
+                    'Time Machine (${widget.revisions.length} mốc)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
                 ),
+                const SizedBox(width: 8),
+                if (widget.canRestore)
+                  FilledButton.icon(
+                    onPressed: () {
+                      Navigator.pop(context);
+                      widget.onRestore(selected);
+                    },
+                    icon: const Icon(Icons.restore, size: 16),
+                    label: const Text('Khôi phục'),
+                  )
+                else
+                  Tooltip(
+                    message: 'Chỉ chủ ghi chú mới khôi phục',
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: colorScheme.secondaryContainer.withValues(alpha: 0.72),
+                        borderRadius: BorderRadius.circular(M3ETokens.chipPillRadius),
+                      ),
+                      child: Text(
+                        'Chỉ xem',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: colorScheme.onSecondaryContainer,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ),
+                  ),
               ],
             ),
             const SizedBox(height: 12),

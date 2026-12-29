@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:note/models/collab_models.dart';
+import 'package:note/services/collab_backup_service.dart';
 import 'package:note/services/worker_api_client.dart';
 
 class CollabPullResult {
@@ -94,6 +95,36 @@ class CollabMembersSnapshot {
     required this.onlineCount,
     required this.totalCount,
     required this.members,
+  });
+}
+
+class CollabBackupPushResult {
+  final String commitId;
+  final int serverSeq;
+  final int byteSize;
+  final bool duplicate;
+
+  const CollabBackupPushResult({
+    required this.commitId,
+    required this.serverSeq,
+    required this.byteSize,
+    this.duplicate = false,
+  });
+}
+
+class CollabBackupListResult {
+  final String projectId;
+  final String ownerId;
+  final bool canRestore;
+  final int nextSeq;
+  final List<CollabBackupCommit> commits;
+
+  const CollabBackupListResult({
+    required this.projectId,
+    required this.ownerId,
+    required this.canRestore,
+    required this.nextSeq,
+    required this.commits,
   });
 }
 
@@ -447,5 +478,100 @@ class CollabApiClient {
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw StateError('Remove member failed (${res.statusCode}): ${res.body}');
     }
+  }
+
+  /// Appends an E2EE Git-style backup commit (`keyframe` | `delta` | `revert`)
+  /// to `server-go` (`POST /api/collab/backups`).
+  Future<CollabBackupPushResult> pushBackup({
+    required String commitId,
+    required String projectId,
+    int parentSeq = 0,
+    int baseSeq = 0,
+    required String kind,
+    int epochId = 1,
+    required String ciphertext,
+    String signature = '',
+    String summaryStats = '',
+    required DateTime startedAt,
+    required DateTime committedAt,
+  }) async {
+    final res = await _api.sendSignedRequest(
+      method: 'POST',
+      path: '/api/collab/backups',
+      body: {
+        'commit_id': commitId,
+        'project_id': projectId,
+        'parent_seq': parentSeq,
+        'base_seq': baseSeq,
+        'kind': kind,
+        'epoch_id': epochId,
+        'ciphertext': ciphertext,
+        'signature': signature,
+        'summary_stats': summaryStats,
+        'started_at': startedAt.toUtc().toIso8601String(),
+        'committed_at': committedAt.toUtc().toIso8601String(),
+      },
+    );
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw StateError('Push backup failed (${res.statusCode}): ${res.body}');
+    }
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    return CollabBackupPushResult(
+      commitId: data['commit_id']?.toString() ?? commitId,
+      serverSeq: (data['server_seq'] as num?)?.toInt() ?? 0,
+      byteSize: (data['byte_size'] as num?)?.toInt() ?? ciphertext.length,
+      duplicate: data['duplicate'] == true,
+    );
+  }
+
+  /// Lists ordered E2EE backup commits for [projectId] (`GET /api/collab/backups`).
+  Future<CollabBackupListResult> listBackups({
+    required String projectId,
+    int afterSeq = 0,
+    int limit = 100,
+  }) async {
+    final res = await _api.sendSignedRequest(
+      method: 'GET',
+      path: '/api/collab/backups',
+      queryParameters: {
+        'project_id': projectId,
+        'after_seq': afterSeq.toString(),
+        'limit': limit.toString(),
+      },
+    );
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw StateError('List backups failed (${res.statusCode}): ${res.body}');
+    }
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final raw = data['commits'] as List<dynamic>? ?? const [];
+    final commits = raw.map((item) {
+      final m = item as Map<String, dynamic>;
+      return CollabBackupCommit(
+        commitId: m['commit_id']?.toString() ?? '',
+        projectId: m['project_id']?.toString() ?? projectId,
+        serverSeq: (m['server_seq'] as num?)?.toInt() ?? 0,
+        parentSeq: (m['parent_seq'] as num?)?.toInt() ?? 0,
+        baseSeq: (m['base_seq'] as num?)?.toInt() ?? 0,
+        kind: m['kind']?.toString() ?? 'delta',
+        authorId: m['author_id']?.toString() ?? '',
+        authorName: m['author_name']?.toString() ?? '',
+        epochId: (m['epoch_id'] as num?)?.toInt() ?? 1,
+        ciphertextB64: m['ciphertext']?.toString() ?? '',
+        byteSize: (m['byte_size'] as num?)?.toInt() ?? 0,
+        summaryStats: m['summary_stats']?.toString() ?? '',
+        startedAt: DateTime.tryParse(m['started_at']?.toString() ?? '') ??
+            DateTime.now().toUtc(),
+        committedAt: DateTime.tryParse(m['committed_at']?.toString() ?? '') ??
+            DateTime.now().toUtc(),
+      );
+    }).toList();
+
+    return CollabBackupListResult(
+      projectId: data['project_id']?.toString() ?? projectId,
+      ownerId: data['owner_id']?.toString() ?? '',
+      canRestore: data['can_restore'] == true,
+      nextSeq: (data['next_seq'] as num?)?.toInt() ?? afterSeq,
+      commits: commits,
+    );
   }
 }

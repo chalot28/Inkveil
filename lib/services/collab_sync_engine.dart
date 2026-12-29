@@ -2,6 +2,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter_quill/quill_delta.dart';
 import 'package:note/models/collab_models.dart';
 import 'package:note/services/collab_crypto.dart';
+import 'package:note/services/collab_native_bridge.dart';
 
 /// Client-side append-only collaboration sync engine MVP.
 ///
@@ -28,6 +29,12 @@ class CollabSyncEngine {
   final String localUserId;
   final SimpleKeyPair? localExchangeKeyPair;
 
+  /// Optional Go native crypto core bridge (`libinkveil_collab.so`).
+  /// When provided, batch Ed25519 verification, XChaCha20-Poly1305 decryption,
+  /// stale-epoch tagging, and HMAC presence slots are offloaded to Go, falling
+  /// back to pure Dart automatically if a native call fails.
+  final CollabNativeBridge? nativeBridge;
+
   /// Trusted Ed25519 public keys keyed by `userId`.
   final Map<String, String> memberPublicKeys;
 
@@ -46,22 +53,54 @@ class CollabSyncEngine {
     required EpochRecord initialEpoch,
     Map<String, String>? memberPublicKeys,
     this.localExchangeKeyPair,
+    this.nativeBridge,
   })  : currentEpochId = initialEpoch.epochId,
         memberPublicKeys = Map<String, String>.from(memberPublicKeys ?? const {}) {
     epochs[initialEpoch.epochId] = initialEpoch;
   }
 
+  bool get isUsingNativeCore => nativeBridge != null;
+
   EpochRecord get currentEpoch => epochs[currentEpochId]!;
+
+  /// Computes an opaque HMAC-SHA256 presence slot token for [blockId] using
+  /// the active epoch key, offloading to Go native core when available.
+  String computePresenceSlot(String blockId) {
+    final bridge = nativeBridge;
+    if (bridge != null) {
+      try {
+        return bridge.computePresenceSlot(
+          projectEpochKey: currentEpoch.keyBytes,
+          blockId: blockId,
+        );
+      } catch (_) {
+        // Fall back to pure Dart below.
+      }
+    }
+    return CollabCrypto.computePresenceSlot(
+      projectEpochKey: currentEpoch.keyBytes,
+      blockId: blockId,
+    );
+  }
 
   /// Processes an unordered or ordered batch of encrypted [WireMutation]s.
   ///
   /// Strictly advances [lastAppliedSeq] for every packet above the cursor,
   /// even when signature verification, decryption, or Delta parsing fails.
   Future<void> applyOrderedMutations(List<WireMutation> incoming) async {
-    final sorted = List<WireMutation>.from(incoming)
+    final pending = incoming
+        .where((m) => m.serverSeq > lastAppliedSeq)
+        .toList()
       ..sort((a, b) => a.serverSeq.compareTo(b.serverSeq));
+    if (pending.isEmpty) return;
 
-    for (final mutation in sorted) {
+    final bridge = nativeBridge;
+    if (bridge != null) {
+      final handled = await _applyBatchWithNativeBridge(bridge, pending);
+      if (handled) return;
+    }
+
+    for (final mutation in pending) {
       if (mutation.serverSeq <= lastAppliedSeq) {
         continue;
       }
@@ -84,6 +123,113 @@ class CollabSyncEngine {
         lastAppliedSeq = mutation.serverSeq;
       }
     }
+  }
+
+  Future<bool> _applyBatchWithNativeBridge(
+    CollabNativeBridge bridge,
+    List<WireMutation> initialPending,
+  ) async {
+    var remaining = initialPending;
+    while (remaining.isNotEmpty) {
+      NativeBatchResult result;
+      try {
+        result = bridge.verifyAndDecryptBatch(
+          projectId: projectId,
+          lastAppliedSeq: lastAppliedSeq,
+          currentEpochId: currentEpochId,
+          currentEpochPublishedAtSeq: currentEpoch.publishedAtSeq,
+          epochKeys: epochs.map((k, v) => MapEntry(k, v.keyBytes)),
+          memberPublicKeys: memberPublicKeys,
+          mutations: remaining,
+        );
+      } catch (_) {
+        return false;
+      }
+      if (!result.ok) {
+        return false;
+      }
+
+      final wireBySeq = <int, WireMutation>{
+        for (final m in remaining) m.serverSeq: m,
+      };
+      final acceptedBySeq = <int, NativeDecryptedMutation>{
+        for (final a in result.accepted) a.serverSeq: a,
+      };
+      final quarantinedBySeq = <int, QuarantinedMutation>{
+        for (final q in result.quarantined) q.serverSeq: q,
+      };
+
+      var rotatedAtSeq = -1;
+      for (final mutation in remaining) {
+        if (mutation.serverSeq <= lastAppliedSeq) continue;
+
+        final q = quarantinedBySeq[mutation.serverSeq];
+        if (q != null) {
+          quarantine.add(q);
+          lastAppliedSeq = mutation.serverSeq;
+          continue;
+        }
+
+        final decrypted = acceptedBySeq[mutation.serverSeq];
+        if (decrypted == null) {
+          lastAppliedSeq = mutation.serverSeq;
+          continue;
+        }
+
+        final wire = wireBySeq[mutation.serverSeq]!;
+        try {
+          final type = _parseMutationType(decrypted.typeName);
+          if (type == null) {
+            _recordQuarantine(wire, 'unknown_mutation_type');
+          } else if (type == CollabMutationType.epochRotate) {
+            final signingEpoch = epochs[decrypted.epochId];
+            if (signingEpoch == null) {
+              _recordQuarantine(wire, 'unknown_epoch');
+            } else {
+              final prevEpoch = currentEpochId;
+              await _handleEpochRotate(wire, signingEpoch, decrypted.payload);
+              lastAppliedSeq = mutation.serverSeq;
+              if (currentEpochId != prevEpoch) {
+                rotatedAtSeq = mutation.serverSeq;
+                break;
+              }
+            }
+          } else {
+            _routeDecryptedMutation(
+              wire,
+              type,
+              decrypted.payload,
+              isStaleEpoch: decrypted.isStaleEpoch,
+            );
+          }
+        } catch (e) {
+          quarantine.add(
+            QuarantinedMutation(
+              serverSeq: wire.serverSeq,
+              mutationId: wire.mutationId,
+              authorId: wire.authorId,
+              reason: 'malformed_payload',
+              errorDetail: e.toString(),
+              recordedAt: DateTime.now().toUtc(),
+            ),
+          );
+        } finally {
+          lastAppliedSeq = mutation.serverSeq;
+        }
+      }
+
+      if (rotatedAtSeq >= 0) {
+        // Re-run remaining mutations with the newly installed epoch key so
+        // post-rotation packets aren't misclassified as `unknown_epoch`.
+        remaining = remaining.where((m) => m.serverSeq > rotatedAtSeq).toList();
+      } else {
+        if (result.nextSeq > lastAppliedSeq) {
+          lastAppliedSeq = result.nextSeq;
+        }
+        break;
+      }
+    }
+    return true;
   }
 
   Future<void> _processSingle(WireMutation mutation) async {
@@ -136,6 +282,15 @@ class CollabSyncEngine {
         mutation.serverSeq > currentEpoch.publishedAtSeq;
 
     // 7. Route by mutation type.
+    _routeDecryptedMutation(mutation, type, payload, isStaleEpoch: isStaleEpoch);
+  }
+
+  void _routeDecryptedMutation(
+    WireMutation mutation,
+    CollabMutationType type,
+    Map<String, dynamic> payload, {
+    required bool isStaleEpoch,
+  }) {
     switch (type) {
       case CollabMutationType.blockCreate:
         _handleBlockCreate(mutation, payload, isStaleEpoch: isStaleEpoch);
