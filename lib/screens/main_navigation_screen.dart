@@ -225,15 +225,26 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           onTap: () => _onItemTapped(index),
           child: SizedBox(
             height: 40,
-            width: _isRailExtended ? double.infinity : 40,
-            child: _isRailExtended
-                ? Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: Row(
-                      children: [
-                        glyph,
-                        const SizedBox(width: 12),
-                        Expanded(
+            width: double.infinity,
+            child: ClipRect(
+              child: OverflowBox(
+                alignment: Alignment.centerLeft,
+                minWidth: 184,
+                maxWidth: 184,
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 40,
+                      height: 40,
+                      child: Center(child: glyph),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: AnimatedOpacity(
+                        opacity: _isRailExtended ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 160),
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 12),
                           child: Text(
                             label,
                             maxLines: 1,
@@ -249,22 +260,24 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                             ),
                           ),
                         ),
-                      ],
+                      ),
                     ),
-                  )
-                : Center(child: glyph),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       );
 
       if (_isRailExtended) {
         return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
           child: button,
         );
       }
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3),
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
         child: Tooltip(
           message: label,
           preferBelow: false,
@@ -303,20 +316,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: Column(
-                  crossAxisAlignment: _isRailExtended
-                      ? CrossAxisAlignment.stretch
-                      : CrossAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     const SizedBox(height: 10),
                     // Top collapse/expand button
                     Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: _isRailExtended ? 8 : 0,
-                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
                       child: Align(
-                        alignment: _isRailExtended
-                            ? Alignment.centerLeft
-                            : Alignment.center,
+                        alignment: Alignment.centerLeft,
                         child: Tooltip(
                           message: _isRailExtended ? 'Thu gọn' : 'Mở rộng',
                           preferBelow: false,
@@ -329,8 +336,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                               onTap: () =>
                                   setState(() => _isRailExtended = !_isRailExtended),
                               child: SizedBox(
-                                width: 38,
-                                height: 38,
+                                width: 40,
+                                height: 40,
                                 child: Icon(
                                   _isRailExtended
                                       ? Icons.menu_open_rounded
@@ -365,12 +372,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                     ),
                     const SizedBox(height: 4),
                     Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        _isRailExtended ? 10 : 0,
-                        0,
-                        _isRailExtended ? 10 : 0,
-                        10,
-                      ),
+                      padding: const EdgeInsets.fromLTRB(7, 0, 7, 10),
                       child: _buildActivePlanBadge(colorScheme),
                     ),
                   ],
@@ -421,15 +423,26 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           onTap: () => _onItemTapped(5),
           child: SizedBox(
             height: 40,
-            width: _isRailExtended ? double.infinity : 40,
-            child: _isRailExtended
-                ? Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: Row(
-                      children: [
-                        Icon(icon, size: 19, color: fg),
-                        const SizedBox(width: 12),
-                        Expanded(
+            width: double.infinity,
+            child: ClipRect(
+              child: OverflowBox(
+                alignment: Alignment.centerLeft,
+                minWidth: 184,
+                maxWidth: 184,
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 40,
+                      height: 40,
+                      child: Center(child: Icon(icon, size: 19, color: fg)),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: AnimatedOpacity(
+                        opacity: _isRailExtended ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 160),
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 12),
                           child: Text(
                             planName,
                             maxLines: 1,
@@ -442,10 +455,12 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                             ),
                           ),
                         ),
-                      ],
+                      ),
                     ),
-                  )
-                : Center(child: Icon(icon, size: 19, color: fg)),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),

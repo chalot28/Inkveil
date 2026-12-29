@@ -6,10 +6,12 @@ import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/imported_document.dart';
 import '../models/note.dart';
 import '../models/research_space.dart';
 import '../services/ai_service.dart';
+import '../services/worker_api_client.dart';
 import '../services/document_import_service.dart';
 import '../services/document_parser_service.dart';
 import '../services/local_database_service.dart';
@@ -102,10 +104,351 @@ class _GeminiScreenState extends State<GeminiScreen> {
   final Map<String, String> _mentionedNotes = {};
   final Map<String, int> _mentionedNoteIds = {}; // Map Title -> ID for applying suggestions
 
+  // Model family & reasoning effort selector ("fast" | "balanced", "low" | "high" | "max")
+  static const String _prefModelFamily = 'inkveil_ai_model_family';
+  static const String _prefReasoningEffort = 'inkveil_ai_reasoning_effort';
+  String _selectedModelFamily = 'fast';
+  String _selectedReasoningEffort = 'low';
+  Set<String> _allowedModelTiers = {'fast'};
+
+  String get _resolvedModelTier {
+    if (_selectedModelFamily == 'fast') return 'fast';
+    if (_selectedReasoningEffort == 'max') return 'reasoning';
+    return 'balanced';
+  }
+
+  String get _modelButtonLabel {
+    if (_selectedModelFamily == 'fast') return 'Fast';
+    switch (_selectedReasoningEffort) {
+      case 'max':
+        return 'Balanced · Max';
+      case 'high':
+        return 'Balanced · High';
+      default:
+        return 'Balanced · Low';
+    }
+  }
+
+  Future<void> _loadModelPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedFamily = prefs.getString(_prefModelFamily) ?? 'fast';
+      final savedEffort = prefs.getString(_prefReasoningEffort) ?? 'low';
+      Set<String> allowed = {'fast'};
+      if (WorkerApiClient().isConfigured && _authService.isLoggedIn) {
+        try {
+          final q = await WorkerApiClient().getAiQuota();
+          final rawList = q['allowed_model_tiers'];
+          if (rawList is List && rawList.isNotEmpty) {
+            allowed = rawList.map((e) => e.toString().toLowerCase()).toSet();
+          }
+        } catch (_) {}
+      }
+      var family = savedFamily == 'balanced' ? 'balanced' : 'fast';
+      var effort = (savedEffort == 'high' || savedEffort == 'max') ? savedEffort : 'low';
+      if (family == 'balanced' && !allowed.contains('balanced')) {
+        family = 'fast';
+        effort = 'low';
+      }
+      if (effort == 'max' && !allowed.contains('reasoning')) {
+        effort = allowed.contains('balanced') ? 'high' : 'low';
+      }
+      if (!mounted) return;
+      setState(() {
+        _allowedModelTiers = allowed;
+        _selectedModelFamily = family;
+        _selectedReasoningEffort = family == 'fast' ? 'low' : effort;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _saveModelPreferences(String family, String effort) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefModelFamily, family);
+      await prefs.setString(_prefReasoningEffort, effort);
+    } catch (_) {}
+  }
+
+  final GlobalKey _modelButtonKey = GlobalKey();
+  bool _isModelMenuOpen = false;
+
+  void _selectModel(String family, String effort) {
+    final finalEffort = family == 'fast' ? 'low' : effort;
+    setState(() {
+      _selectedModelFamily = family;
+      _selectedReasoningEffort = finalEffort;
+    });
+    _saveModelPreferences(family, finalEffort);
+  }
+
+  Future<void> _showModelPickerMenu() async {
+    final renderBox =
+        _modelButtonKey.currentContext?.findRenderObject() as RenderBox?;
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    if (renderBox == null || overlay == null) return;
+
+    final canBalanced = _allowedModelTiers.contains('balanced');
+    final canMax = _allowedModelTiers.contains('reasoning');
+    final buttonTopLeft =
+        renderBox.localToGlobal(Offset.zero, ancestor: overlay);
+    final buttonSize = renderBox.size;
+    const menuWidth = 224.0;
+    final left = (buttonTopLeft.dx + (buttonSize.width - menuWidth) / 2)
+        .clamp(12.0, overlay.size.width - menuWidth - 12.0);
+    final top = buttonTopLeft.dy + buttonSize.height + 6;
+
+    setState(() => _isModelMenuOpen = true);
+    try {
+      await showGeneralDialog<void>(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: 'Đóng chọn model',
+        barrierColor: Colors.black.withValues(alpha: 0.04),
+        transitionDuration: const Duration(milliseconds: 220),
+        pageBuilder: (ctx, _, __) {
+          final cs = Theme.of(ctx).colorScheme;
+          return Stack(
+            children: [
+              Positioned(
+                left: left,
+                top: top,
+                width: menuWidth,
+                child: Material(
+                  color: cs.surfaceContainerLowest,
+                  elevation: 10,
+                  shadowColor: Colors.black.withValues(alpha: 0.12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    side: BorderSide(
+                      color: cs.outlineVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Padding(
+                    padding: const EdgeInsets.all(6),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        InkWell(
+                          borderRadius: BorderRadius.circular(11),
+                          onTap: () {
+                            _selectModel('fast', 'low');
+                            Navigator.pop(ctx);
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 9,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.bolt_rounded, size: 17, color: cs.primary),
+                                const SizedBox(width: 9),
+                                Text(
+                                  'Fast',
+                                  style: Theme.of(ctx)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(fontWeight: FontWeight.w600),
+                                ),
+                                const Spacer(),
+                                if (_selectedModelFamily == 'fast')
+                                  Icon(Icons.check_rounded, size: 17, color: cs.primary)
+                                else
+                                  Text(
+                                    'Nhanh',
+                                    style: Theme.of(ctx)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(color: cs.onSurfaceVariant),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(11),
+                          onTap: canBalanced
+                              ? () {
+                                  final nextEffort =
+                                      _selectedModelFamily == 'balanced'
+                                          ? _selectedReasoningEffort
+                                          : 'high';
+                                  _selectModel('balanced', nextEffort);
+                                  Navigator.pop(ctx);
+                                }
+                              : null,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 9,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.auto_awesome_rounded,
+                                  size: 17,
+                                  color: canBalanced ? cs.primary : cs.outline,
+                                ),
+                                const SizedBox(width: 9),
+                                Text(
+                                  'Balanced',
+                                  style: Theme.of(ctx)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(
+                                        fontWeight: FontWeight.w600,
+                                        color: canBalanced
+                                            ? cs.onSurface
+                                            : cs.outline,
+                                      ),
+                                ),
+                                const Spacer(),
+                                if (_selectedModelFamily == 'balanced')
+                                  Icon(Icons.check_rounded, size: 17, color: cs.primary)
+                                else if (!canBalanced)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: cs.secondaryContainer,
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Text(
+                                      'Pro',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: cs.onSecondaryContainer,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        if (canBalanced) ...[
+                          const Divider(height: 10, indent: 8, endIndent: 8),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(6, 0, 6, 4),
+                            child: Row(
+                              children: [
+                                for (final item in const [
+                                  ('low', 'Low'),
+                                  ('high', 'High'),
+                                  ('max', 'Max'),
+                                ])
+                                  Expanded(
+                                    child: Builder(
+                                      builder: (ctx) {
+                                        final effort = item.$1;
+                                        final label = item.$2;
+                                        final enabled = effort == 'max'
+                                            ? canMax
+                                            : canBalanced;
+                                        final isSelected =
+                                            _selectedModelFamily == 'balanced' &&
+                                                _selectedReasoningEffort == effort;
+                                        return Padding(
+                                          padding: const EdgeInsets.symmetric(horizontal: 2),
+                                          child: InkWell(
+                                            borderRadius: BorderRadius.circular(999),
+                                            onTap: enabled
+                                                ? () {
+                                                    _selectModel('balanced', effort);
+                                                    Navigator.pop(ctx);
+                                                  }
+                                                : null,
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(vertical: 5),
+                                              alignment: Alignment.center,
+                                              decoration: BoxDecoration(
+                                                color: isSelected
+                                                    ? cs.primary
+                                                    : Colors.transparent,
+                                                borderRadius: BorderRadius.circular(999),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Text(
+                                                    label,
+                                                    style: TextStyle(
+                                                      fontSize: 11.5,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: isSelected
+                                                          ? cs.onPrimary
+                                                          : (enabled
+                                                              ? cs.onSurfaceVariant
+                                                              : cs.outline),
+                                                    ),
+                                                  ),
+                                                  if (effort == 'max' && !canMax) ...[
+                                                    const SizedBox(width: 2),
+                                                    Icon(
+                                                      Icons.lock_outline_rounded,
+                                                      size: 10,
+                                                      color: cs.outline,
+                                                    ),
+                                                  ],
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+        transitionBuilder: (ctx, anim, _, child) {
+          final curved = CurvedAnimation(
+            parent: anim,
+            curve: Curves.easeOutCubic,
+            reverseCurve: Curves.easeInCubic,
+          );
+          return FadeTransition(
+            opacity: curved,
+            child: SlideTransition(
+              position: Tween<Offset>(
+                begin: const Offset(0, -0.04),
+                end: Offset.zero,
+              ).animate(curved),
+              child: ScaleTransition(
+                scale: Tween<double>(begin: 0.94, end: 1.0).animate(curved),
+                alignment: Alignment.topCenter,
+                child: child,
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      if (mounted) setState(() => _isModelMenuOpen = false);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _authService.addListener(_handleAuthChange);
+    _loadModelPreferences();
     _loadSpaces();
     _loadSessions();
     _refreshImportedDocs();
@@ -1092,6 +1435,7 @@ class _GeminiScreenState extends State<GeminiScreen> {
         recentHistory: recentFormatted,
         selectedDocIds: _activeSpaceId == null ? const <int>{} : _selectedDocIds,
         shouldCancel: () => _isCancelled,
+        modelTier: _resolvedModelTier,
       );
 
       if (_activeSpaceId != null) {
@@ -1118,6 +1462,7 @@ class _GeminiScreenState extends State<GeminiScreen> {
             'role': 'model',
             'message': fullMessage,
             'raw_answer': agentRes.answer,
+            'reasoning': agentRes.reasoning,
             'cited_chunks': agentRes.citedChunks,
           });
           widget.onCompanionMessagesChanged?.call(
@@ -2339,10 +2684,57 @@ class _GeminiScreenState extends State<GeminiScreen> {
                 }
               }
             }
-            return Text(
-              activeSpace != null ? activeSpace.title : 'Inkveil AI',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            final modelButton = Material(
+              key: _modelButtonKey,
+              color: Colors.transparent,
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: _showModelPickerMenu,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Inkveil $_modelButtonLabel',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: theme.colorScheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      AnimatedRotation(
+                        turns: _isModelMenuOpen ? 0.5 : 0.0,
+                        duration: const Duration(milliseconds: 200),
+                        curve: Curves.easeOutCubic,
+                        child: Icon(
+                          Icons.keyboard_arrow_down_rounded,
+                          size: 20,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+            if (activeSpace == null) {
+              return modelButton;
+            }
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    activeSpace.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                modelButton,
+              ],
             );
           },
         ),
@@ -3210,12 +3602,57 @@ class _GeminiScreenState extends State<GeminiScreen> {
     final citedList = (chat['cited_chunks'] is List<CitedDocumentChunk>)
         ? chat['cited_chunks'] as List<CitedDocumentChunk>
         : const <CitedDocumentChunk>[];
+    final reasoningText = (chat['reasoning'] ?? '').toString().trim();
 
     return Padding(
       padding: const EdgeInsets.only(top: 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (reasoningText.isNotEmpty) ...[
+            Theme(
+              data: theme.copyWith(dividerColor: Colors.transparent),
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: cs.outlineVariant.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: ExpansionTile(
+                  tilePadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+                  childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                  visualDensity: VisualDensity.compact,
+                  leading: Icon(
+                    Icons.psychology_outlined,
+                    size: 18,
+                    color: cs.primary,
+                  ),
+                  title: Text(
+                    'Quá trình suy nghĩ',
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  children: [
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: SelectableText(
+                        reasoningText,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          height: 1.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           if (citedList.isNotEmpty) ...[
             Wrap(
               spacing: 6,

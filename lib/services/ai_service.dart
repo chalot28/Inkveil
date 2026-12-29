@@ -646,6 +646,7 @@ class AiService {
   /// `list_documents`, `search_documents`, `read_document_section`, and note tools.
   Future<({
     String answer,
+    String reasoning,
     List<Note> citations,
     List<String> docCitations,
     List<CitedDocumentChunk> citedChunks,
@@ -658,6 +659,7 @@ class AiService {
     List<Map<String, String>> recentHistory = const [],
     Set<int>? selectedDocIds,
     bool Function()? shouldCancel,
+    String modelTier = 'fast',
   }) async {
     final apiKey = await getGroqApiKey();
     final worker = WorkerApiClient();
@@ -839,18 +841,22 @@ class AiService {
             'Bạn là trợ lý AI thông minh tích hợp trong ứng dụng ghi chú bảo mật Inkveil. '
             'Nếu có nguồn tài liệu trích xuất, hãy ưu tiên dựa vào đó và ghi rõ trích dẫn [Tên file · Trang/Sheet]. '
             'Trả lời ngắn gọn, tự nhiên, chính xác bằng ngôn ngữ người dùng sử dụng.',
-        modelTier: 'fast',
-        maxTokens: 1024,
+        modelTier: modelTier,
+        maxTokens: modelTier == 'reasoning'
+            ? 2048
+            : (modelTier == 'balanced' ? 1536 : 1024),
         temperature: 0.5,
       );
       final answer = (res['reply'] ?? '').toString().trim();
-      final modelName = (res['model'] ?? 'server-go').toString();
+      final reasoning = (res['reasoning'] ?? '').toString().trim();
+      final modelName = 'inkveil-$modelTier';
       if (saveHistory) {
         await _dbService.addChatMessage('model', answer, modelName, sessionId: sessionId);
         scheduleRollingSummary();
       }
       return (
         answer: answer,
+        reasoning: reasoning,
         citations: const <Note>[],
         docCitations: docCitations,
         citedChunks: citedChunksMap.values.toList(),
@@ -1240,6 +1246,7 @@ class AiService {
 
     return (
       answer: finalAnswer,
+      reasoning: '',
       citations: citedById.values.toList(),
       docCitations: docCitations.toList(),
       citedChunks: citedChunksMap.values.toList(),

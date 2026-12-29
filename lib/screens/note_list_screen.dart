@@ -55,10 +55,10 @@ class _NoteListScreenState extends State<NoteListScreen> {
   DateTime? _lastSyncTime;
   String _syncStatus = 'Chưa đồng bộ';
   DateTime? _lastUserActivityTime;
-  DateTime? _lastSyncAttemptTime;
+  static DateTime? _lastGlobalSyncAttemptTime;
   Timer? _syncTimer;
   Timer? _debounceSyncTimer;
-  static const Duration _autoSyncCooldown = Duration(seconds: 30);
+  static const Duration _autoSyncCooldown = Duration(seconds: 60);
   static const Duration _editDebounce = Duration(seconds: 15);
 
   SmartFilter _activeFilter = SmartFilter.all;
@@ -140,15 +140,16 @@ class _NoteListScreenState extends State<NoteListScreen> {
       return;
     }
 
-    // Respect cooldown on automatic/pull syncs to avoid hammering the Worker.
+    // Respect global cooldown on automatic/pull syncs so switching tabs
+    // never hammers the server or reloads unnecessarily.
     final now = DateTime.now();
     if (!force &&
-        _lastSyncAttemptTime != null &&
-        now.difference(_lastSyncAttemptTime!) < _autoSyncCooldown) {
+        _lastGlobalSyncAttemptTime != null &&
+        now.difference(_lastGlobalSyncAttemptTime!) < _autoSyncCooldown) {
       return;
     }
 
-    _lastSyncAttemptTime = now;
+    _lastGlobalSyncAttemptTime = now;
     if (!mounted) return;
     setState(() {
       _isLoading = _notes.isEmpty;
@@ -159,7 +160,7 @@ class _NoteListScreenState extends State<NoteListScreen> {
     try {
       final syncResult = await _syncService.syncAll();
       if (syncResult.success) {
-        HapticFeedback.lightImpact();
+        if (force) HapticFeedback.lightImpact();
         await _reloadLocalNotes();
         final lastSync = await SyncMetadata.getLastSyncTime();
         if (mounted) {
