@@ -90,7 +90,7 @@ void main() {
       blockId: 'b1',
     );
     expect(goSlot, equals(dartSlot));
-  });
+  }, skip: Platform.isLinux ? false : 'Linux-only libinkveil_collab.so FFI test');
 
   test('CollabSyncEngine uses native Go bridge end-to-end including mid-batch epochRotate', () async {
     const libPath = 'native/collab_core/dist/linux/libinkveil_collab.so';
@@ -269,5 +269,5 @@ void main() {
       engine.computePresenceSlot('b1'),
       equals(CollabCrypto.computePresenceSlot(projectEpochKey: epoch2Key, blockId: 'b1')),
     );
-  });
+  }, skip: Platform.isLinux ? false : 'Linux-only libinkveil_collab.so FFI test');
 }
