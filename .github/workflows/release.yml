@@ -210,11 +210,11 @@ jobs:
           path: dist/android/*
           if-no-files-found: error
 
-  # Build 2: Linux x64 (tar.gz)
+  # Build 2: Linux x64 (tar.gz + deb)
   build-linux-release:
     name: Build Release (Linux)
     needs: [verify-hygiene-and-analyze, verify-tests]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -275,6 +275,14 @@ jobs:
           test -d build/linux/x64/release/bundle/data/flutter_assets
           test -d build/linux/x64/release/bundle/lib
           mkdir -p dist/linux
+
+          # Include optional native Go cores in the bundle if present
+          if [ -f native/collab_core/dist/linux/libinkveil_collab.so ]; then
+            cp native/collab_core/dist/linux/libinkveil_collab.so build/linux/x64/release/bundle/lib/
+          fi
+          if [ -f native/vpn_core/dist/linux/libinkveil_vpn.so ]; then
+            cp native/vpn_core/dist/linux/libinkveil_vpn.so build/linux/x64/release/bundle/lib/
+          fi
 
           # 1. Portable tar.gz
           tar -czf "dist/linux/Inkveil-${VER}-linux-x64.tar.gz" \
@@ -338,6 +346,77 @@ jobs:
           name: release-linux
           path: dist/linux/*
           if-no-files-found: error
+
+  # Build 2b: Ubuntu Snap (.snap) & Publish to Snap Store (App Center)
+  build-snap-release:
+    name: Build & Publish Snap (Ubuntu App Center)
+    needs: [verify-hygiene-and-analyze, build-linux-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: linux_artifact
+
+      - name: Stage Flutter Linux bundle for Snapcraft
+        run: |
+          VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
+          SNAP_VER="${VER#v}"
+          rm -rf snap_stage
+          mkdir -p snap_stage/opt/inkveil
+          tar -xzf "linux_artifact/Inkveil-${VER}-linux-x64.tar.gz" -C snap_stage/opt/inkveil
+          chmod 755 snap_stage/opt/inkveil/note_app
+
+          # Sync snap version with release version
+          sed -i "s/^version:.*/version: '${SNAP_VER}'/" snap/snapcraft.yaml
+          grep '^version:' snap/snapcraft.yaml
+
+      - name: Install Snapcraft
+        run: |
+          sudo snap install snapcraft --classic
+
+      - name: Pack Snap (.snap)
+        run: |
+          VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
+          SNAP_VER="${VER#v}"
+          snapcraft pack --destructive-mode
+          mkdir -p dist/snap
+          SNAP_FILE=$(ls -1 inkveil_*.snap | head -n1)
+          test -n "$SNAP_FILE"
+          mv "$SNAP_FILE" "dist/snap/Inkveil-${VER}-linux-amd64.snap"
+          cd dist/snap
+          sha256sum * > snap.sha256
+          ls -lh
+
+      - name: Upload Snap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-snap
+          path: dist/snap/*
+          if-no-files-found: error
+
+      - name: Publish to Ubuntu Snap Store
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          VER="${{ needs.verify-hygiene-and-analyze.outputs.version }}"
+          SNAP_PATH="dist/snap/Inkveil-${VER}-linux-amd64.snap"
+          if [ -z "$SNAPCRAFT_STORE_CREDENTIALS" ]; then
+            echo "::warning::SNAPCRAFT_STORE_CREDENTIALS secret is not configured. Skipping Snap Store upload; .snap is still attached to the GitHub Release."
+            exit 0
+          fi
+          if [[ "$VER" == *-* ]]; then
+            CHANNEL="latest/edge"
+          else
+            CHANNEL="latest/stable"
+          fi
+          echo "Uploading ${SNAP_PATH} to Snap Store channel: ${CHANNEL}"
+          snapcraft upload --release="$CHANNEL" "$SNAP_PATH"
 
   # Build 3: Windows x64 (Portable ZIP + Inno Setup Installer EXE)
   build-windows-release:
@@ -488,6 +567,7 @@ jobs:
       - verify-hygiene-and-analyze
       - build-android-release
       - build-linux-release
+      - build-snap-release
       - build-windows-release
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -573,6 +653,7 @@ jobs:
             | Format | Download | Notes |
             | :--- | :--- | :--- |
             | **DEB** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.deb`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.deb) | Debian / Ubuntu (`sudo apt install ./Inkveil-*.deb`) |
+            | **SNAP** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.snap`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-amd64.snap) | Ubuntu App Center / Snap Store (`sudo snap install --dangerous ./Inkveil-*.snap`) |
             | **TAR.GZ** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-x64.tar.gz`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-linux-x64.tar.gz) | Portable archive |
 
             ### Verify Checksums

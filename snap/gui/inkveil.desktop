@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Inkveil
+GenericName=Note-Taking App
+Comment=Private, offline-first, end-to-end encrypted knowledge & collaboration workspace
+Exec=inkveil %U
+Icon=${SNAP}/meta/gui/inkveil.png
+Terminal=false
+Type=Application
+Categories=Office;Utility;
+Keywords=notes;markdown;encrypted;collaboration;ai;knowledge;
+StartupWMClass=note_app

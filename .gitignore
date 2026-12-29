@@ -86,3 +86,7 @@ tailscaled.state
 
 # Large offline speech models (exceeds GitHub 100 MB limit)
 native/whisper/models/*.bin
+
+# Snap build staging & output
+snap_stage/
+*.snap

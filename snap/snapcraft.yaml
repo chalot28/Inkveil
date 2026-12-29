@@ -1,0 +1,52 @@
+name: inkveil
+base: core24
+version: '1.4.3'
+summary: Offline-first E2EE notes, collaboration & local AI workspace
+description: |
+  Inkveil is an offline-first, cross-platform knowledge and collaboration
+  workspace built with Flutter and native Go cores:
+
+  - Rich-text editor with inline resizable tables, templates, Time Machine
+    version history, Smart Folders, Wiki-links, and Knowledge Graph.
+  - Real-time E2EE team collaboration (XChaCha20-Poly1305 + Ed25519),
+    9-digit ID + rotating 8-digit invite codes, live RBAC, and inline
+    per-author diffs.
+  - Local-document Research Spaces & grounded AI (PDF, DOCX, XLSX, MD, TXT,
+    CSV, JSON, LOG) with verbatim citations.
+  - Sketch canvas, inline Math Notes, and offline Speech-to-Text
+    (Vosk, Sherpa-ONNX, Whisper).
+  - Veil Keep isolated encrypted local vault and built-in Tailscale /
+    SOCKS5 / HTTP networking.
+
+icon: snap/gui/inkveil.png
+grade: stable
+confinement: strict
+
+platforms:
+  amd64:
+
+apps:
+  inkveil:
+    command: opt/inkveil/note_app
+    extensions: [gnome]
+    plugs:
+      - network
+      - network-bind
+      - home
+      - audio-record
+      - audio-playback
+      - password-manager-service
+      - removable-media
+      - unity7
+    environment:
+      LD_LIBRARY_PATH: "$SNAP/opt/inkveil/lib:$LD_LIBRARY_PATH"
+
+parts:
+  inkveil:
+    plugin: dump
+    source: snap_stage
+    stage-packages:
+      - libsqlite3-0
+      - libsecret-1-0
+      - liblzma5
+      - libjsoncpp25
