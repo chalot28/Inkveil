@@ -639,6 +639,19 @@ jobs:
             Write-Warning "WiX Toolset not found; skipping .msi generation."
           }
 
+          # 4. Microsoft Store package (.msix)
+          $msixVer = "$msiVer.0"
+          Write-Host "Building Microsoft Store MSIX package version $msixVer..."
+          dart run msix:create --store --version "$msixVer" --build-windows false
+          $msixFile = Get-ChildItem -Path "build\windows\x64\runner\Release" -Filter "*.msix" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($msixFile) {
+            Copy-Item $msixFile.FullName "dist\windows\Inkveil-$ver-windows-x64.msix" -Force
+            Write-Host "MSIX packaged: dist\windows\Inkveil-$ver-windows-x64.msix"
+          } else {
+            Write-Error "MSIX build succeeded but no .msix file was found in build\windows\x64\runner\Release"
+            exit 1
+          }
+
           $lines = Get-ChildItem "dist\windows" -File | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
@@ -738,6 +751,7 @@ jobs:
             ### Windows (x64)
             | Format | Download | Notes |
             | :--- | :--- | :--- |
+            | **MSIX** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64.msix`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64.msix) | Microsoft Store package |
             | **MSI** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64.msi`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64.msi) | Windows Installer (recommended) |
             | **EXE** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64-setup.exe`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64-setup.exe) | Inno Setup installer |
             | **ZIP** | [`Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64-portable.zip`](https://github.com/${{ github.repository }}/releases/download/${{ needs.verify-hygiene-and-analyze.outputs.version }}/Inkveil-${{ needs.verify-hygiene-and-analyze.outputs.version }}-windows-x64-portable.zip) | Portable (no install) |

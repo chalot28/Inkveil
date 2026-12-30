@@ -54,6 +54,7 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.3
+  msix: ^3.18.0
 
 flutter:
   uses-material-design: true
@@ -70,3 +71,14 @@ flutter:
     - assets/models/vosk-model-small-vn/graph/
     - assets/models/vosk-model-small-vn/graph/phones/
     - assets/models/vosk-model-small-vn/ivector/
+
+msix_config:
+  display_name: Inkveil
+  publisher_display_name: chalot28
+  identity_name: chalot28.Inkveil
+  publisher: CN=AA9E3A82-0FB6-413C-AE91-5086029F633C
+  logo_path: assets/icon/icon.png
+  store: true
+  capabilities: internetClient,microphone
+  architecture: x64
+  languages: vi-VN, en-US
